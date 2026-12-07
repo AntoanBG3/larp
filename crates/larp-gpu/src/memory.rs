@@ -978,4 +978,111 @@ mod tests {
         assert_eq!(&dir[12 * 2..12 * 2 + 2], &[0, 0]);
         assert_eq!(copy_numbers[12], 0);
     }
+
+    /// Two copies whose spans overlap: the second fills only the pages the
+    /// first left empty, with offsets from its own start, and emptying
+    /// either takes back only the pages it filled.
+    #[test]
+    fn overlapping_spans_fill_only_empty_pages_and_empty_only_their_own() {
+        const TOTAL_PAGES: usize = 64;
+        let mut dir = vec![0u32; TOTAL_PAGES * 2];
+        let mut copy_numbers = vec![0 as CopyNumber; TOTAL_PAGES];
+        let (a_first, b_first) = (10 * PAGE, 15 * PAGE + 0x100);
+        // SAFETY: `dir` holds `TOTAL_PAGES * 2` u32s.
+        let mut a = unsafe {
+            fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, a_first, 10 * PAGE, 1)
+        };
+        // SAFETY: as above.
+        let mut b = unsafe {
+            fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, b_first, 10 * PAGE, 2)
+        };
+        assert_eq!(a, (10..20).collect::<Vec<u32>>());
+        // b starts mid-page 15, so its first whole page is 16; 16..20 are a's.
+        assert_eq!(b, (20..25).collect::<Vec<u32>>());
+        for p in 10..25usize {
+            let (n, first) = if p < 20 { (1, a_first) } else { (2, b_first) };
+            assert_eq!(copy_numbers[p], n, "page {p}");
+            assert_eq!(dir[p * 2], u32::from(n), "page {p}");
+            assert_eq!(dir[p * 2 + 1], (p as u64 * PAGE - first) as u32, "page {p}");
+        }
+
+        // SAFETY: every page in `a` is `< TOTAL_PAGES`.
+        unsafe { empty_directory_pages(dir.as_mut_ptr(), &mut copy_numbers, &mut a, 1) };
+        assert_eq!(a, (10..20).collect::<Vec<u32>>());
+        for p in 20..25usize {
+            assert_eq!(copy_numbers[p], 2, "b's page {p} survives a's emptying");
+            assert_eq!(dir[p * 2 + 1], (p as u64 * PAGE - b_first) as u32);
+        }
+        // Filled again, b claims the pages a gave back.
+        // SAFETY: as above.
+        let more = unsafe {
+            fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, b_first, 10 * PAGE, 2)
+        };
+        assert_eq!(more, (16..20).collect::<Vec<u32>>());
+        b.extend(more);
+        // SAFETY: as above.
+        unsafe { empty_directory_pages(dir.as_mut_ptr(), &mut copy_numbers, &mut b, 2) };
+        assert!(copy_numbers.iter().all(|&n| n == 0));
+        assert!(dir.iter().all(|&w| w == 0));
+    }
+
+    /// Adjacent spans filled from two threads. `Memory` lives in `MEMORY`'s
+    /// mutex and every fill runs under it, as here: each span's offsets,
+    /// fence and numbers are written by one thread at a time, and the page
+    /// they meet at goes to whichever fills first, once.
+    #[test]
+    fn adjacent_spans_from_two_threads_each_fill_their_pages_once() {
+        const TOTAL_PAGES: usize = 64;
+        struct Dir {
+            words: Vec<u32>,
+            copy_numbers: Vec<CopyNumber>,
+        }
+        for round in 0..200 {
+            let dir = Arc::new(std::sync::Mutex::new(Dir {
+                words: vec![0; TOTAL_PAGES * 2],
+                copy_numbers: vec![0; TOTAL_PAGES],
+            }));
+            let go = Arc::new(std::sync::Barrier::new(2));
+            // Span 1 ends one page into span 2's first page: both reach page 20 whole.
+            let spans = [
+                (1 as CopyNumber, 10 * PAGE, 11 * PAGE),
+                (2, 20 * PAGE, 10 * PAGE),
+            ];
+            let threads: Vec<_> = spans
+                .into_iter()
+                .map(|(n, first, len)| {
+                    let (dir, go) = (dir.clone(), go.clone());
+                    std::thread::spawn(move || {
+                        go.wait();
+                        let mut d = dir.lock().unwrap();
+                        let Dir {
+                            words,
+                            copy_numbers,
+                        } = &mut *d;
+                        // SAFETY: `words` holds `TOTAL_PAGES * 2` u32s.
+                        let pages = unsafe {
+                            fill_directory_span(words.as_mut_ptr(), copy_numbers, first, len, n)
+                        };
+                        (n, first, pages)
+                    })
+                })
+                .collect();
+            let filled: Vec<(CopyNumber, u64, Vec<u32>)> =
+                threads.into_iter().map(|t| t.join().unwrap()).collect();
+            let d = dir.lock().unwrap();
+            let mut claimed = 0;
+            for (n, first, pages) in &filled {
+                for &p in pages {
+                    let p = p as usize;
+                    assert_eq!(d.copy_numbers[p], *n, "round {round}, page {p}");
+                    assert_eq!(d.words[p * 2], u32::from(*n));
+                    assert_eq!(d.words[p * 2 + 1], (p as u64 * PAGE - first) as u32);
+                    claimed += 1;
+                }
+            }
+            // Pages 10..=29, each once; page 20 to one span only.
+            assert_eq!(claimed, 20, "round {round}");
+            assert!((10..30).all(|p| d.copy_numbers[p] != 0));
+        }
+    }
 }
