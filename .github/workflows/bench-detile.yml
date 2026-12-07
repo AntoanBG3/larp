@@ -1,0 +1,28 @@
+name: bench-detile (scratch)
+on:
+  pull_request:
+jobs:
+  bench:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build both
+        shell: bash
+        run: |
+          git worktree add ../base 399096496474f22781c0774729ada2a82031f922
+          cp crates/larp-formats/tests/detile_bench.rs ../base/crates/larp-formats/tests/
+          cargo test --release -p larp-formats --test detile_bench --no-run
+          (cd ../base && cargo test --release -p larp-formats --test detile_bench --no-run)
+      - name: Run interleaved
+        shell: bash
+        run: |
+          wmic cpu get name 2>/dev/null || true
+          for i in 1 2 3; do
+            echo "=== #1716 round $i"
+            cargo test --release -p larp-formats --test detile_bench detile_tile_medians -- --ignored --nocapture 2>&1 | grep -vE "^(running|test |$)|Finished|Running"
+            echo "=== main round $i"
+            (cd ../base && cargo test --release -p larp-formats --test detile_bench detile_tile_medians -- --ignored --nocapture 2>&1 | grep -vE "^(running|test |$)|Finished|Running")
+          done
