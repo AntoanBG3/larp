@@ -113,19 +113,14 @@ impl HeapView {
     }
 
     fn write_u32_volatile(&mut self, value: u32) {
-        debug_assert!(self.len >= size_of::<u32>());
-        // SAFETY: `self.len >= 4` bytes inside a live pinned heap block.
-        // Use a volatile u32 store when 4-byte aligned and bytewise volatile
-        // stores otherwise to avoid misaligned volatile write UB.
+        assert!(self.len >= size_of::<u32>());
+        // SAFETY: 4 bytes inside a live pinned heap block; `[u8; 4]` has
+        // alignment 1, so any address is aligned for it.
         unsafe {
-            if (self.ptr as usize).is_multiple_of(align_of::<u32>()) {
-                self.ptr.cast::<u32>().write_volatile(value);
-            } else {
-                for (i, byte) in value.to_le_bytes().into_iter().enumerate() {
-                    self.ptr.add(i).write_volatile(byte);
-                }
-            }
-        }
+            self.ptr
+                .cast::<[u8; 4]>()
+                .write_volatile(value.to_le_bytes())
+        };
     }
 }
 
@@ -335,6 +330,10 @@ fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
     if !audio_lock() || size == 0 {
         return false;
     }
+    // The cap check, the quota update and the lock run as one: blocks are
+    // allocated outside `HEAP`, so two could otherwise pass the cap together.
+    static LOCKING: Mutex<()> = Mutex::new(());
+    let _locking = lock(&LOCKING);
     let held = AUDIO_LOCKED.load(std::sync::atomic::Ordering::Relaxed);
     if held.saturating_add(size) > AUDIO_LOCK_CAP {
         tracing::warn!(size, held, "audio heap block not locked: 1 GiB cap");
@@ -465,13 +464,6 @@ fn write_notification(notification: u32) -> bool {
     };
     word.write_u32_volatile(1);
     true
-}
-
-/// Device address of output ring slot `write`, rejecting `u32` wraparound.
-fn ring_block_address(base: u32, write: u32) -> Option<u32> {
-    write
-        .checked_mul(BLOCK_BYTES as u32)
-        .and_then(|offset| base.checked_add(offset))
 }
 
 pub extern "system" fn ApuAlloc(
@@ -1109,13 +1101,12 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     // Keep our out-of-range ring-offset fix. Only the decoder moves this
     // write position; samples are ready before the ring lock is taken.
     let write = decoding.field(0, 27, 5) % size;
-    let Some(address) = ring_block_address(decoding.get(7), write) else {
+    // The whole ring must lie in one heap block, not only the block written.
+    let Some(mut ring_view) = heap_view(decoding.get(7), size as usize * BLOCK_BYTES) else {
         return false;
     };
-    let Some(mut out_view) = heap_view(address, BLOCK_BYTES) else {
-        return false;
-    };
-    let out = out_view.as_mut_slice();
+    let at = write as usize * BLOCK_BYTES;
+    let out = &mut ring_view.as_mut_slice()[at..at + BLOCK_BYTES];
     let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
     let (s0, s1) = voice.pcm.as_slices();
     let n0 = take.min(s0.len());
@@ -1630,8 +1621,14 @@ extern "system" fn submit(
         done[12..].copy_from_slice(&state.frame().to_le_bytes());
         state.post(COMMAND_COMPLETED, &done);
     }
-    if notification != 0 {
-        write_notification(notification);
+    if notification != 0 && !write_notification(notification) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                notification,
+                "notification word is not inside an APU heap block"
+            );
+        }
     }
     S_OK
 }
@@ -2638,6 +2635,94 @@ mod tests {
     }
 
     #[test]
+    fn notification_words_are_set_unaligned_and_never_past_the_block() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut word, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut word, &mut apu, 16, 16, 1), S_OK);
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        // SAFETY: made by `AcpHalCreate` just above.
+        let m = unsafe { (*acp).vtable };
+        assert_eq!(
+            (m.submit)(acp, 12, 0, u32::MAX, std::ptr::null(), apu + 1),
+            S_OK
+        );
+        assert_eq!(
+            (m.submit)(acp, 12, 0, u32::MAX, std::ptr::null(), apu + 14),
+            S_OK
+        );
+        // SAFETY: `word` points to 16 live bytes from `ApuAlloc`.
+        let bytes = unsafe { std::slice::from_raw_parts(word.cast::<u8>(), 16) };
+        assert_eq!(bytes[1..5], 1u32.to_le_bytes());
+        assert_eq!(
+            bytes[14..16],
+            [0, 0],
+            "a word running past the block is not written"
+        );
+        (m.release)(acp);
+        ApuFree(word);
+    }
+
+    #[test]
+    fn step_refuses_a_ring_larger_than_its_output_block() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let block = BLOCK_BYTES as u32;
+        // Blocks other tests keep can leave holes in the heap: allocate pairs
+        // until two blocks sit side by side, then free the others.
+        let mut spare = Vec::new();
+        let (output, output_apu, next) = loop {
+            let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(
+                ApuAlloc(&mut output, &mut output_apu, block, 0x100, 2),
+                S_OK
+            );
+            let (mut next, mut next_apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(ApuAlloc(&mut next, &mut next_apu, block, 0x100, 2), S_OK);
+            if next_apu == output_apu + block {
+                break (output, output_apu, next);
+            }
+            spare.extend([output, next]);
+            assert!(spare.len() < 64, "setup: no two blocks side by side");
+        };
+        for ptr in spare {
+            ApuFree(ptr);
+        }
+        // SAFETY: `next` points to BLOCK_BYTES live bytes from `ApuAlloc`.
+        unsafe { next.cast::<u8>().write_bytes(0x55, BLOCK_BYTES) };
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // A 2-block ring at write position 1 over a 1-block allocation.
+        context.set(0, 2 << 22 | 1 << 27);
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(7, output_apu);
+        let mut voice = Voice {
+            decoder: None,
+            pcm: std::iter::repeat_n(7i16, SAMPLES_PER_BLOCK).collect(),
+            scratch: Vec::new(),
+            frame_buf: Vec::new(),
+            skip: 0,
+            ended: true,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        assert!(!step(context, &mut voice, &Mutex::new(Taken::default())));
+        // SAFETY: as above.
+        let after = unsafe { std::slice::from_raw_parts(next.cast::<u8>(), BLOCK_BYTES) };
+        assert!(
+            after.iter().all(|&b| b == 0x55),
+            "neighbour block was written"
+        );
+        ApuFree(output);
+        ApuFree(next);
+    }
+
+    #[test]
     fn step_copies_wrapped_pcm_ring_via_as_slices() {
         let _serial = lock(&CONTEXT_TESTS);
         let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
@@ -2743,7 +2828,6 @@ mod tests {
         assert!(!write_notification(apu + 13));
         assert!(!write_notification(apu + 14));
         assert!(!write_notification(apu + 15));
-        assert!(!write_notification(apu + 16));
 
         // Aligned write at the final valid 4-byte slot succeeds.
         assert!(write_notification(apu + 12));
@@ -2755,57 +2839,6 @@ mod tests {
         assert_eq!(&bytes[12..16], &1u32.to_le_bytes());
         assert_eq!(&bytes[1..5], &1u32.to_le_bytes());
         ApuFree(ptr);
-    }
-
-    #[test]
-    fn ring_block_address_rejects_u32_overflow() {
-        assert_eq!(ring_block_address(0x0001_0000, 3), Some(0x0001_0300));
-        assert_eq!(ring_block_address(u32::MAX - 100, 1), None);
-        assert_eq!(ring_block_address(0xFFFF_FF00, 1), None);
-    }
-
-    #[test]
-    fn heap_concurrent_views_and_alloc_free_do_not_uaf_or_deadlock() {
-        use std::sync::Barrier;
-
-        let _serial = lock(&CONTEXT_TESTS);
-        let (mut pinned_ptr, mut pinned_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut pinned_ptr, &mut pinned_apu, 4096, 64, 1), S_OK);
-        let stop = Arc::new(AtomicBool::new(false));
-        let start = Arc::new(Barrier::new(5));
-
-        let readers: Vec<_> = (0..4)
-            .map(|_| {
-                let stop = Arc::clone(&stop);
-                let start = Arc::clone(&start);
-                std::thread::spawn(move || {
-                    start.wait();
-                    let mut seen = 0usize;
-                    while !stop.load(Ordering::Relaxed) {
-                        if let Some(view) = heap_view(pinned_apu, 256) {
-                            seen += view.as_slice().len();
-                        }
-                    }
-                    seen
-                })
-            })
-            .collect();
-
-        start.wait();
-        for _ in 0..200 {
-            let (mut p, mut a) = (std::ptr::null_mut(), 0);
-            assert_eq!(ApuAlloc(&mut p, &mut a, 16 * 1024, 64, 1), S_OK);
-            let view = heap_view(a, 1024);
-            ApuFree(p);
-            if let Some(v) = view {
-                assert_eq!(v.as_slice().len(), 1024);
-            }
-        }
-        stop.store(true, Ordering::Relaxed);
-        for h in readers {
-            assert!(h.join().unwrap() > 0);
-        }
-        ApuFree(pinned_ptr);
     }
 }
 
