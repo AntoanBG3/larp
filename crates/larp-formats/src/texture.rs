@@ -895,10 +895,7 @@ impl Layout {
         let table = self.table.ok_or(Error::Unsupported)?.0;
         let block_log2 = self.alignment.trailing_zeros();
         let block_bytes = self.alignment as usize;
-        let slab = u64::from(m.pitch)
-            * u64::from(m.rows)
-            * u64::from(self.block[2])
-            * n as u64;
+        let slab = u64::from(m.pitch) * u64::from(m.rows) * u64::from(self.block[2]) * n as u64;
 
         if let Some(tail) = m.tail {
             // Mip tails always lie inside a single block of `block_bytes`.
@@ -1666,8 +1663,9 @@ mod tests {
                     for y in 0..m.height {
                         for x in 0..m.width {
                             let off = layout.offset(mip, x, y, z_arg).unwrap() as usize;
-                            let lin =
-                                z as usize * depth_pitch + y as usize * row_pitch + x as usize * bpe;
+                            let lin = z as usize * depth_pitch
+                                + y as usize * row_pitch
+                                + x as usize * bpe;
                             assert_eq!(
                                 &linear[lin..lin + bpe],
                                 &tiled[off..off + bpe],
@@ -1850,42 +1848,98 @@ mod tests {
         let cases: &[(&str, Desc, usize)] = &[
             (
                 "4K BC7 SW_64KB_S (16B)",
-                desc(Dimension::Tex2d, [4096, 4096, 1], 1, 16, 4, Swizzle::SW_64KB_S),
+                desc(
+                    Dimension::Tex2d,
+                    [4096, 4096, 1],
+                    1,
+                    16,
+                    4,
+                    Swizzle::SW_64KB_S,
+                ),
                 32,
             ),
             (
                 "4K BC1 SW_64KB_S (8B)",
-                desc(Dimension::Tex2d, [4096, 4096, 1], 1, 8, 4, Swizzle::SW_64KB_S),
+                desc(
+                    Dimension::Tex2d,
+                    [4096, 4096, 1],
+                    1,
+                    8,
+                    4,
+                    Swizzle::SW_64KB_S,
+                ),
                 64,
             ),
             (
                 "2K RGBA8 SW_64KB_S (4B)",
-                desc(Dimension::Tex2d, [2048, 2048, 1], 1, 4, 1, Swizzle::SW_64KB_S),
+                desc(
+                    Dimension::Tex2d,
+                    [2048, 2048, 1],
+                    1,
+                    4,
+                    1,
+                    Swizzle::SW_64KB_S,
+                ),
                 32,
             ),
             (
                 "2K R16 SW_64KB_S (2B)",
-                desc(Dimension::Tex2d, [2048, 2048, 1], 1, 2, 1, Swizzle::SW_64KB_S),
+                desc(
+                    Dimension::Tex2d,
+                    [2048, 2048, 1],
+                    1,
+                    2,
+                    1,
+                    Swizzle::SW_64KB_S,
+                ),
                 64,
             ),
             (
                 "2K R8 SW_64KB_S (1B)",
-                desc(Dimension::Tex2d, [2048, 2048, 1], 1, 1, 1, Swizzle::SW_64KB_S),
+                desc(
+                    Dimension::Tex2d,
+                    [2048, 2048, 1],
+                    1,
+                    1,
+                    1,
+                    Swizzle::SW_64KB_S,
+                ),
                 64,
             ),
             (
                 "4K BC7 SW_64KB_D (16B)",
-                desc(Dimension::Tex2d, [4096, 4096, 1], 1, 16, 4, Swizzle::SW_64KB_D),
+                desc(
+                    Dimension::Tex2d,
+                    [4096, 4096, 1],
+                    1,
+                    16,
+                    4,
+                    Swizzle::SW_64KB_D,
+                ),
                 32,
             ),
             (
                 "2K RGBA8 SW_64KB_D (4B)",
-                desc(Dimension::Tex2d, [2048, 2048, 1], 1, 4, 1, Swizzle::SW_64KB_D),
+                desc(
+                    Dimension::Tex2d,
+                    [2048, 2048, 1],
+                    1,
+                    4,
+                    1,
+                    Swizzle::SW_64KB_D,
+                ),
                 32,
             ),
             (
                 "1K BC7 SW_4KB_S (16B)",
-                desc(Dimension::Tex2d, [1024, 1024, 1], 1, 16, 4, Swizzle::SW_4KB_S),
+                desc(
+                    Dimension::Tex2d,
+                    [1024, 1024, 1],
+                    1,
+                    16,
+                    4,
+                    Swizzle::SW_4KB_S,
+                ),
                 256,
             ),
         ];
