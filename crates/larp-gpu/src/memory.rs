@@ -953,7 +953,7 @@ mod tests {
         const TOTAL_PAGES: usize = 16;
         let mut dir = vec![0u32; TOTAL_PAGES * 2];
         let mut copy_numbers = vec![0 as CopyNumber; TOTAL_PAGES];
-        let first = 12 * PAGE + 1; // runs past the directory's end and ends mid-page
+        let first = 12 * PAGE + 1; // starts mid-page and runs past the directory's end
         let len = 10 * PAGE;
         // SAFETY: `dir` holds `TOTAL_PAGES * 2` u32s.
         let pages = unsafe { fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, first, len, 3) };
@@ -963,5 +963,19 @@ mod tests {
         // SAFETY: as above.
         let none = unsafe { fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, u64::MAX - 1, 4, 3) };
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn batched_fill_leaves_a_partial_tail_inside_the_directory_empty() {
+        const TOTAL_PAGES: usize = 16;
+        let mut dir = vec![0u32; TOTAL_PAGES * 2];
+        let mut copy_numbers = vec![0 as CopyNumber; TOTAL_PAGES];
+        // Ends one byte into page 12, well before the directory's last entry.
+        // SAFETY: `dir` holds `TOTAL_PAGES * 2` u32s.
+        let pages =
+            unsafe { fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, 8 * PAGE + 1, 4 * PAGE, 3) };
+        assert_eq!(pages, vec![9, 10, 11]); // page 12 ends past the span: left empty
+        assert_eq!(&dir[12 * 2..12 * 2 + 2], &[0, 0]);
+        assert_eq!(copy_numbers[12], 0);
     }
 }
