@@ -527,9 +527,9 @@ impl Memory {
 }
 
 /// Fills every empty directory page fully contained in `[first, first + len)`
-/// with `copy_num` and its byte offset from `first`, issuing **one** `SeqCst`
-/// fence between writing all offsets and publishing all copy numbers (instead
-/// of one fence per 64 KiB page).
+/// (the last entry excepted, as on main) with `copy_num` and its byte offset
+/// from `first`: all offsets first, one `SeqCst` fence, then the numbers, so a
+/// shader that sees a number reads its offset. Returns the pages filled.
 ///
 /// # Safety
 /// `dir` must point to at least `copy_numbers.len() * 2` writable `u32` slots.
@@ -558,8 +558,7 @@ unsafe fn fill_directory_span(
         at += PAGE;
     }
     if !pages.is_empty() {
-        // One fence guarantees every offset is visible in WC/device memory
-        // before any copy number transitions from 0 to `copy_num`.
+        // Orders every offset store before any number store.
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         let n = u32::from(copy_num);
         for &page in &pages {
@@ -572,8 +571,9 @@ unsafe fn fill_directory_span(
     pages
 }
 
-/// Empties every page in `pages` that still holds `number`, issuing **one**
-/// `SeqCst` fence between zeroing all copy numbers and zeroing all offsets.
+/// Empties every page in `pages` that still holds `number` and keeps in
+/// `pages` only those it emptied: all numbers first, one `SeqCst` fence,
+/// then their offsets, so a shader that sees no number reads no offset.
 ///
 /// # Safety
 /// `dir` must point to at least `copy_numbers.len() * 2` writable `u32` slots,
@@ -825,8 +825,6 @@ pub(crate) fn ready(
     let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
     let looks = [(0, 2, true), (1, 3, writes)];
     let now = m.now;
-    let mut to_refresh: Vec<(Arc<Shadow>, u64, u64)> = Vec::new();
-    let mut to_write: Vec<(Arc<Shadow>, u64, u64)> = Vec::new();
     for (epoch, each, wanted) in looks {
         if !wanted || !list.first_use(key(epoch, m.handed)) {
             continue;
@@ -851,7 +849,7 @@ pub(crate) fn ready(
             }
             if each == 2 {
                 count(W_REFRESHED, len);
-                to_refresh.push((c.shadow.clone(), start, len));
+                c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
             } else if c.shadow.uploaded() {
                 // A buffer object the title made for the CPU to write and the
                 // GPU to read: that a program storing by address could reach
@@ -859,27 +857,15 @@ pub(crate) fn ready(
                 // (counted).
                 crate::bufobj::directory_declared();
             } else {
-                to_write.push((c.shadow.clone(), start, len));
+                c.shadow.gpu_writes(list, start, len);
             }
         }
     }
-    let keep_buffers = first_read.then(|| (m.directory.0.clone(), m.faults.0.clone()));
-    let ready = Ready { directory: m.directory.2, faults: m.faults.2, base };
-    // Release `MEMORY` before running potentially expensive `Shadow::refresh` /
-    // `Shadow::gpu_writes` / `list.keep` work so other recording threads are
-    // never serialized behind this list's shadow updates.
-    drop(guard);
-    for (shadow, start, len) in to_refresh {
-        shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
+    if first_read {
+        list.keep(&m.directory.0);
+        list.keep(&m.faults.0);
     }
-    for (shadow, start, len) in to_write {
-        shadow.gpu_writes(list, start, len);
-    }
-    if let Some((directory, faults)) = keep_buffers {
-        list.keep(&directory);
-        list.keep(&faults);
-    }
-    Some(ready)
+    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
 }
 
 #[cfg(test)]
@@ -963,57 +949,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn bench_directory_batch_vs_per_page_fence() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        const PAGES: usize = 8_192; // 512 MiB section
-        const RUNS: usize = 1_000;
-        let mut dir = vec![0u32; (PAGES + 2) * 2];
-        let mut copy_numbers = vec![0 as CopyNumber; PAGES + 2];
-
-        // Old: per-page SeqCst fence on fill + empty.
-        let t0 = Instant::now();
-        for _ in 0..RUNS {
-            for p in 0..PAGES {
-                copy_numbers[p] = 1;
-                unsafe {
-                    let e = dir.as_mut_ptr().add(p * 2);
-                    e.add(1).write_volatile((p as u32) * PAGE as u32);
-                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                    e.write_volatile(1);
-                }
-            }
-            for p in 0..PAGES {
-                copy_numbers[p] = 0;
-                unsafe {
-                    let e = dir.as_mut_ptr().add(p * 2);
-                    e.write_volatile(0);
-                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                    e.add(1).write_volatile(0);
-                }
-            }
-        }
-        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        black_box(&dir);
-
-        // New: one SeqCst fence per batch fill + one per batch empty.
-        let t0 = Instant::now();
-        for _ in 0..RUNS {
-            let mut pages = unsafe {
-                fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, 0, PAGES as u64 * PAGE, 1)
-            };
-            unsafe {
-                empty_directory_pages(dir.as_mut_ptr(), &mut copy_numbers, &mut pages, 1);
-            }
-        }
-        let new_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        black_box(&dir);
-
-        eprintln!(
-            "directory fill+empty ({RUNS} x {PAGES} pages): per-page mfence {old_ms:.2} ms -> batched 1 mfence {new_ms:.2} ms ({:.1}x)",
-            old_ms / new_ms.max(0.001)
-        );
+    fn batched_fill_leaves_the_last_entry_and_partial_pages_empty() {
+        const TOTAL_PAGES: usize = 16;
+        let mut dir = vec![0u32; TOTAL_PAGES * 2];
+        let mut copy_numbers = vec![0 as CopyNumber; TOTAL_PAGES];
+        let first = 12 * PAGE + 1; // runs past the directory's end and ends mid-page
+        let len = 10 * PAGE;
+        // SAFETY: `dir` holds `TOTAL_PAGES * 2` u32s.
+        let pages = unsafe { fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, first, len, 3) };
+        assert_eq!(pages, vec![13, 14]); // page 12 is partial; 15, the last entry, stays empty
+        assert_eq!(&dir[15 * 2..], &[0, 0]);
+        assert_eq!(copy_numbers[15], 0);
+        // SAFETY: as above.
+        let none = unsafe { fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, u64::MAX - 1, 4, 3) };
+        assert!(none.is_empty());
     }
 }
