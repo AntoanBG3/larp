@@ -216,6 +216,20 @@ fn pick_fullest(heaps: &[Option<Heap>], len: u64) -> Option<(usize, u64, u64)> {
     best.map(|(_, i, at, n)| (i, at, n))
 }
 
+/// Per kind: held over making a heap ([`take`]), so that takes short of room
+/// at once make one heap, not one each. Taken with no pool lock held; a pool
+/// lock may be taken under it, never the other way round.
+static MAKING: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+
+/// Cuts `len` bytes from the fullest heap of `pool` with a free piece that
+/// long, first fit within it: the heap, its number and the offset.
+fn cut(pool: &mut Pool, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let (i, at, n) = pick_fullest(&pool.heaps, len)?;
+    let h = pool.heaps[i].as_mut()?;
+    h.free.take(at, n, len);
+    Some((h.heap.clone(), i, at))
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
@@ -227,17 +241,29 @@ fn pick_fullest(heaps: &[Option<Heap>], len: u64) -> Option<(usize, u64, u64)> {
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. Making is one at a time per kind ([`MAKING`]): a take
+/// short of room looks for room again once it holds that lock, so takes short
+/// of room at once (sparse spans of different buffers, `crate::sparse`) make
+/// one heap, and a creation refused under memory pressure is not followed by
+/// another that would only set `refused` too.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     {
         let mut pool = pool(kind as usize);
-        if let Some((i, at, n)) = pick_fullest(&pool.heaps, len)
-            && let Some(h) = pool.heaps[i].as_mut()
-        {
-            h.free.take(at, n, len);
-            return Some((h.heap.clone(), i, at));
+        if let Some(found) = cut(&mut pool, len) {
+            return Some(found);
+        }
+        if pool.refused {
+            return None;
+        }
+    }
+    // One making at a time per kind. Another take may have made a heap with
+    // room, or been refused, while this one waited.
+    let _making = MAKING[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut pool = pool(kind as usize);
+        if let Some(found) = cut(&mut pool, len) {
+            return Some(found);
         }
         if pool.refused {
             return None;
