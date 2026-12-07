@@ -112,6 +112,19 @@ impl HeapView {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 
+    /// The `len` bytes at `offset` inside this view, under the same pin,
+    /// without forming a reference to the rest of the view (another thread
+    /// may be reading it).
+    fn narrow(self, offset: usize, len: usize) -> Option<HeapView> {
+        heap_range_fits(self.len, offset, len).then(|| HeapView {
+            // SAFETY: `offset + len <= self.len`, so the result stays inside
+            // the view, itself inside `_block`.
+            ptr: unsafe { self.ptr.add(offset) },
+            len,
+            _block: self._block,
+        })
+    }
+
     fn write_u32_volatile(&mut self, value: u32) {
         assert!(self.len >= size_of::<u32>());
         // SAFETY: 4 bytes inside a live pinned heap block; `[u8; 4]` has
@@ -1100,12 +1113,14 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     // Keep our out-of-range ring-offset fix. Only the decoder moves this
     // write position; samples are ready before the ring lock is taken.
     let write = decoding.field(0, 27, 5) % size;
-    // The whole ring must lie in one heap block, not only the block written.
-    let Some(mut ring_view) = heap_view(decoding.get(7), size as usize * BLOCK_BYTES) else {
+    // The whole ring must lie in one heap block, not only the block written;
+    // only the block written is borrowed: the mixer may be reading another.
+    let Some(mut out_view) = heap_view(decoding.get(7), size as usize * BLOCK_BYTES)
+        .and_then(|ring| ring.narrow(write as usize * BLOCK_BYTES, BLOCK_BYTES))
+    else {
         return false;
     };
-    let at = write as usize * BLOCK_BYTES;
-    let out = &mut ring_view.as_mut_slice()[at..at + BLOCK_BYTES];
+    let out = out_view.as_mut_slice();
     let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
     let (s0, s1) = voice.pcm.as_slices();
     let n0 = take.min(s0.len());
@@ -2760,6 +2775,23 @@ mod tests {
         view.as_mut_slice()[0] = 0xA5;
         assert_eq!(view.as_slice()[0], 0xA5);
         drop(view);
+    }
+
+    #[test]
+    fn narrowed_view_covers_only_its_range_and_keeps_the_pin() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 1024, 64, 1), S_OK);
+        assert!(heap_view(apu, 1024).unwrap().narrow(768, 257).is_none());
+        let mut block = heap_view(apu, 1024).unwrap().narrow(512, 256).expect("block in range");
+        assert_eq!(block.len, 256);
+        assert_eq!(block.ptr as usize, ptr as usize + 512);
+        block.as_mut_slice().fill(0x3C);
+        ApuFree(ptr);
+        // The narrowed view still holds the block after the free.
+        assert_eq!(Arc::strong_count(&block._block), 1);
+        assert!(block.as_slice().iter().all(|&b| b == 0x3C));
+        drop(block);
     }
 
     #[test]
