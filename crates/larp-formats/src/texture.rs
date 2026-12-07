@@ -899,25 +899,69 @@ impl Layout {
 
         if let Some(tail) = m.tail {
             // Mip tails always lie inside a single block of `block_bytes`.
+            // As on main: the column runs are the same on every row and
+            // slice (column bits never overlap the row and depth bits they
+            // are or'ed with), so they are found once and equal aligned runs
+            // are copied as fixed-size chunks.
+            thread_local! {
+                static TAIL_RUNS: std::cell::RefCell<Vec<(usize, usize, usize)>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
             let [tx, ty, tz] = [tail.x as usize, tail.y as usize, tail.z as usize];
-            for z in 0..depth {
-                let (s, inner) = self.split(first + z);
-                let base = if self.thick {
-                    m.offset + u64::from(s) * slab
-                } else {
-                    u64::from(s) * self.slice_size + m.offset
-                } as usize;
-                let z_off = table.axes[2][tz + inner as usize] as usize;
-                let linear_z = z as usize * depth_pitch;
-                for y in 0..m.height as usize {
-                    let yz = (table.axes[1][ty + y] as usize) | z_off;
-                    let lin_row = linear_z + y * row_pitch;
-                    for x in 0..m.width as usize {
-                        let off = base + ((table.axes[0][tx + x] as usize) | yz);
-                        copy_run::<DETILE>(src, dst, off, lin_row + x * n, n);
+            let w = m.width as usize;
+            TAIL_RUNS.with(|runs| {
+                let mut runs = runs.borrow_mut();
+                runs.clear();
+                let mut x = 0;
+                while x < w {
+                    let o = table.axes[0][tx + x] as usize;
+                    let mut k = 1;
+                    while x + k < w && table.axes[0][tx + x + k] as usize == o + k * n {
+                        k += 1;
+                    }
+                    runs.push((o, x * n, k * n));
+                    x += k;
+                }
+                // A mip can end partway through the last run. Check the other
+                // runs once so each row can copy them as fixed-size chunks.
+                let (body, last) = runs.split_at(runs.len().saturating_sub(1));
+                let chunk_size = body.first().map(|run| run.2).filter(|&size| {
+                    body.iter().all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
+                });
+                for z in 0..depth {
+                    let (s, inner) = self.split(first + z);
+                    let base = if self.thick {
+                        m.offset + u64::from(s) * slab
+                    } else {
+                        u64::from(s) * self.slice_size + m.offset
+                    } as usize;
+                    let z_off = table.axes[2][tz + inner as usize] as usize;
+                    let linear_z = z as usize * depth_pitch;
+                    for y in 0..m.height as usize {
+                        let tiled_row = base + ((table.axes[1][ty + y] as usize) | z_off);
+                        let linear_row = linear_z + y * row_pitch;
+                        match chunk_size {
+                            Some(8) if tiled_row.is_multiple_of(8) => {
+                                copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(16) if tiled_row.is_multiple_of(16) => {
+                                copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(32) if tiled_row.is_multiple_of(32) => {
+                                copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(64) if tiled_row.is_multiple_of(64) => {
+                                copy_runs::<64, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(128) if tiled_row.is_multiple_of(128) => {
+                                copy_runs::<128, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                        }
+                        copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
                     }
                 }
-            }
+            });
             return Ok(());
         }
 
@@ -991,6 +1035,35 @@ fn copy_run<const DETILE: bool>(
         (linear, tiled)
     };
     dst[to..][..len].copy_from_slice(&src[from..][..len]);
+}
+
+/// A row of equal runs is contiguous in linear memory. Treat it as a
+/// slice of arrays so only the tiled chunk needs a bounds check per copy.
+/// Use the byte ranges for irregular runs and the last run of each row.
+fn copy_runs<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    runs: &[(usize, usize, usize)],
+    tiled_row: usize,
+    linear_row: usize,
+) {
+    if N == 0 {
+        for &(tiled, linear, len) in runs {
+            copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
+        }
+    } else if DETILE {
+        let tiled = src.as_chunks::<N>().0;
+        let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
+        for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
+            *out = tiled[(tiled_row + offset) / N];
+        }
+    } else {
+        let tiled = dst.as_chunks_mut::<N>().0;
+        let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
+        for (input, &(offset, ..)) in linear.iter().zip(runs) {
+            tiled[(tiled_row + offset) / N] = *input;
+        }
+    }
 }
 
 fn copy_block<const DETILE: bool>(
@@ -2175,185 +2248,6 @@ mod tests {
         assert!(
             checked > 100,
             "only {checked} random descriptions were valid"
-        );
-    }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn texture_detile_tile_throughput() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        let cases: &[(&str, Desc, usize)] = &[
-            (
-                "4K BC7 SW_64KB_S (16B)",
-                desc(
-                    Dimension::Tex2d,
-                    [4096, 4096, 1],
-                    1,
-                    16,
-                    4,
-                    Swizzle::SW_64KB_S,
-                ),
-                32,
-            ),
-            (
-                "4K BC1 SW_64KB_S (8B)",
-                desc(
-                    Dimension::Tex2d,
-                    [4096, 4096, 1],
-                    1,
-                    8,
-                    4,
-                    Swizzle::SW_64KB_S,
-                ),
-                64,
-            ),
-            (
-                "2K RGBA8 SW_64KB_S (4B)",
-                desc(
-                    Dimension::Tex2d,
-                    [2048, 2048, 1],
-                    1,
-                    4,
-                    1,
-                    Swizzle::SW_64KB_S,
-                ),
-                32,
-            ),
-            (
-                "2K R16 SW_64KB_S (2B)",
-                desc(
-                    Dimension::Tex2d,
-                    [2048, 2048, 1],
-                    1,
-                    2,
-                    1,
-                    Swizzle::SW_64KB_S,
-                ),
-                64,
-            ),
-            (
-                "2K R8 SW_64KB_S (1B)",
-                desc(
-                    Dimension::Tex2d,
-                    [2048, 2048, 1],
-                    1,
-                    1,
-                    1,
-                    Swizzle::SW_64KB_S,
-                ),
-                64,
-            ),
-            (
-                "4K BC7 SW_64KB_D (16B)",
-                desc(
-                    Dimension::Tex2d,
-                    [4096, 4096, 1],
-                    1,
-                    16,
-                    4,
-                    Swizzle::SW_64KB_D,
-                ),
-                32,
-            ),
-            (
-                "2K RGBA8 SW_64KB_D (4B)",
-                desc(
-                    Dimension::Tex2d,
-                    [2048, 2048, 1],
-                    1,
-                    4,
-                    1,
-                    Swizzle::SW_64KB_D,
-                ),
-                32,
-            ),
-            (
-                "1K BC7 SW_4KB_S (16B)",
-                desc(
-                    Dimension::Tex2d,
-                    [1024, 1024, 1],
-                    1,
-                    16,
-                    4,
-                    Swizzle::SW_4KB_S,
-                ),
-                256,
-            ),
-        ];
-
-        for &(label, d, iters) in cases {
-            let layout = Layout::new(&d).unwrap();
-            let m = &layout.mips[0];
-            let row_pitch = (m.width as usize * d.element_bytes as usize).next_multiple_of(256);
-            let depth_pitch = row_pitch * m.height as usize;
-            let bytes = m.width as usize * m.height as usize * d.element_bytes as usize;
-            let mut tiled = vec![0u8; layout.size as usize];
-            fill_pattern(&mut tiled, 0xCAFE_BABE);
-            let mut linear = vec![0u8; depth_pitch];
-
-            layout
-                .detile(&tiled, 0, 0, &mut linear, row_pitch, depth_pitch)
-                .unwrap();
-            let t0 = Instant::now();
-            for _ in 0..iters {
-                layout
-                    .detile(
-                        black_box(&tiled),
-                        0,
-                        0,
-                        black_box(&mut linear),
-                        row_pitch,
-                        depth_pitch,
-                    )
-                    .unwrap();
-            }
-            let dt_detile = t0.elapsed();
-
-            layout
-                .tile(&mut tiled, 0, 0, &linear, row_pitch, depth_pitch)
-                .unwrap();
-            let t1 = Instant::now();
-            for _ in 0..iters {
-                layout
-                    .tile(
-                        black_box(&mut tiled),
-                        0,
-                        0,
-                        black_box(&linear),
-                        row_pitch,
-                        depth_pitch,
-                    )
-                    .unwrap();
-            }
-            let dt_tile = t1.elapsed();
-
-            let total_gb = (bytes * iters) as f64 / 1e9;
-            eprintln!(
-                "{label:<25} detile: {:6.2} GB/s ({:6.2} ms/tex) | tile: {:6.2} GB/s ({:6.2} ms/tex)",
-                total_gb / dt_detile.as_secs_f64(),
-                dt_detile.as_secs_f64() * 1e3 / iters as f64,
-                total_gb / dt_tile.as_secs_f64(),
-                dt_tile.as_secs_f64() * 1e3 / iters as f64,
-            );
-        }
-
-        let d = desc(
-            Dimension::Tex2d,
-            [4096, 4096, 1],
-            13,
-            16,
-            4,
-            Swizzle::SW_64KB_S,
-        );
-        let t2 = Instant::now();
-        for _ in 0..100_000 {
-            black_box(Layout::new(black_box(&d)).unwrap());
-        }
-        eprintln!(
-            "Layout::new (4K BC7 13m):  {:6.1} ns/call",
-            t2.elapsed().as_secs_f64() * 1e9 / 100_000.0
         );
     }
 }
