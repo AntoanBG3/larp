@@ -1359,6 +1359,19 @@ struct Hosted {
     casts: Box<[u32]>,
 }
 
+impl Hosted {
+    /// The host side once made; a making in flight is waited for (under
+    /// [`Self::making`], as every reader waited on `made`'s lock on main).
+    /// Only a texture with no host copy yet takes the lock.
+    fn settled(&self) -> Option<&Made> {
+        if let Some(made) = self.made.get() {
+            return Some(made);
+        }
+        let _making = self.making.lock().unwrap_or_else(|e| e.into_inner());
+        self.made.get()
+    }
+}
+
 /// How a title texture came to be, for the texture events' counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Creation {
@@ -1440,9 +1453,8 @@ fn evented_from_creation(this: This, kind: Creation) {
     }
     let address = r.data() as u64;
     let size = footprint(&r.desc).map_or(0, |f| f.size);
-    if PLACED_TEXTURES_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return;
-    }
+    // Always under the table's lock: an insert racing this one is either
+    // seen here or sees this object in `ADDRESSED` ([`texture_at_table`]).
     let placed: Vec<usize> = PLACED_TEXTURES
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -1491,7 +1503,6 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 /// texture leaves the table before it is freed.
 static TARGETS_AT: std::sync::LazyLock<std::sync::RwLock<crate::host::FastMap<u64, usize>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(crate::host::FastMap::default()));
-static TARGETS_AT_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1523,7 +1534,6 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     if !r.host.placed.load(Relaxed)
         || !fills(&r.desc)
         || !one_texture(&r.desc)
-        || TARGETS_AT_LEN.load(std::sync::atomic::Ordering::Acquire) == 0
     {
         return None;
     }
@@ -1582,9 +1592,6 @@ pub(crate) fn cast_at(
     desc: &[u32; 14],
     format: u32,
 ) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
-    if TARGETS_AT_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return None;
-    }
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
@@ -1679,12 +1686,13 @@ pub(crate) fn host_waits(this: This) -> bool {
     let r = resource(this);
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.made.get().is_none()
+        && r.host.settled().is_none()
 }
 
 /// The host side of title texture `this`: lock-free once made, else created
-/// once if `make` says so. `None` for buffers and for textures the host
-/// refuses.
+/// once if `make` says so (without, a making in flight is waited for).
+/// `None` for buffers and for textures the host refuses. The `&'a Made`
+/// lives until the title releases `this` (`Drop for Resource` takes `made`).
 fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
@@ -1694,7 +1702,10 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
     if let Some(made) = r.host.made.get() {
         return Some(made);
     }
-    if !make || r.host.refused.load(Relaxed) {
+    if !make {
+        return r.host.settled();
+    }
+    if r.host.refused.load(Relaxed) {
         return None;
     }
     hosted_make(this, r)
@@ -1775,10 +1786,13 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
     if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
         crate::texevents::object_made(this, &host);
     }
-    let _ = r.host.made.set((host, twin));
     // Slots the title wrote with views of it while it had no host copy
-    // are made before the next submission runs.
-    crate::descriptor::texture_made(this as usize);
+    // are made before the next submission runs. Published under the lock
+    // the submission's drain takes: a list that saw the copy is sent after
+    // its texture is noted for the drain.
+    crate::descriptor::publish_texture_made(this as usize, || {
+        let _ = r.host.made.set((host, twin));
+    });
     r.host.made.get()
 }
 
@@ -1893,7 +1907,7 @@ pub(crate) fn census() -> Census {
         let r = unsafe { &*(at as *const Resource) };
         let start = r.data() as usize;
         let place = usize::from(!(matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e)));
-        let made = r.host.made.get();
+        let made = r.host.settled();
         if place == 0 {
             let kind = match r.desc.flags {
                 f if f & 2 != 0 => 0,
@@ -2287,7 +2301,7 @@ pub(crate) fn host_copy_fed(this: This) -> Option<bool> {
     if this.is_null() {
         return None;
     }
-    resource(this).host.made.get().map(|(h, _)| h.fed())
+    resource(this).host.settled().map(|(h, _)| h.fed())
 }
 
 /// A title texture's host copy if it is made, without making it.
@@ -2595,7 +2609,6 @@ fn hand_out_resource(
             {
                 let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
                 targets.insert(resource.data() as u64, at);
-                TARGETS_AT_LEN.store(targets.len(), std::sync::atomic::Ordering::Release);
             }
             object_changed(resource.data() as u64);
         }
@@ -2655,7 +2668,6 @@ impl Drop for Resource {
                     let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
                     if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                         targets.remove(&at);
-                        TARGETS_AT_LEN.store(targets.len(), std::sync::atomic::Ordering::Release);
                         true
                     } else {
                         false
@@ -3063,7 +3075,7 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     use std::sync::atomic::Ordering::Acquire;
     let at = |this: This, placed: bool| {
         let r = resource(this);
-        let host = r.host.made.get().map(|(h, _)| h.clone());
+        let host = r.host.settled().map(|(h, _)| h.clone());
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
     // Kept for the run ([`PLACED_TEXTURES`]).
@@ -3092,12 +3104,7 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
 /// object's (`crate::texevents`).
 pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
     use std::sync::atomic::Ordering::Acquire;
-    if TARGETS_AT_LEN.load(Acquire) != 0
-        && TARGETS_AT
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&address)
-    {
+    if TARGETS_AT.read().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
         return Some(ObjectAt::HostWritten);
     }
     (ADDRESSED_LEN.load(Acquire) != 0
@@ -3121,7 +3128,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         let r = resource(this);
         let d = &r.desc;
         // (Not asked through `hosted_ref`: looking is no use.)
-        let fed = r.host.made.get().map(|(h, _)| h.fed());
+        let fed = r.host.settled().map(|(h, _)| h.fed());
         let host = match fed {
             None => "none",
             Some(true) => "fed",
@@ -3441,8 +3448,8 @@ impl TextureAtCache {
 ///
 /// With `LARP_TEXTURE_AT_CACHE=1` (opt-in, default off), each recording thread
 /// caches canonicalized `(address, placed_desc_key(desc)) -> This` entries
-/// locally to avoid locking `PLACED_TEXTURES` and walking its 15-word
-/// `BTreeMap` on repeated draws. `PLACED_TEXTURES` is append-only for the
+/// locally to avoid taking `PLACED_TEXTURES`' read lock and hashing the
+/// address on repeated draws. `PLACED_TEXTURES` is append-only for the
 /// lifetime of the process, so cached non-null pointers remain valid for the run.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     #[cfg(feature = "diagnostics")]
@@ -3522,7 +3529,9 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
         .store(true, std::sync::atomic::Ordering::Relaxed);
     // Views placed at the memory of the title's own object there show what
     // that object's events put there: so does this texture's host copy.
-    if fills(&d) && ADDRESSED_LEN.load(std::sync::atomic::Ordering::Acquire) != 0 {
+    // Read under the lock, not past an empty-table check: see
+    // [`evented_from_creation`].
+    if fills(&d) {
         let covered = ADDRESSED
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -3886,199 +3895,57 @@ mod texture_at_cache_tests {
         assert_eq!(table.get(0x1000, &desc_a), Some(0xA9));
     }
 
-    #[test]
-    fn hosted_oncelock_initializes_once_under_contention_and_takes_on_drop() {
-        use std::sync::{
-            Arc, Barrier, Mutex, OnceLock,
-            atomic::{AtomicUsize, Ordering},
-        };
-
-        struct Slot {
-            made: OnceLock<Arc<usize>>,
-            making: Mutex<()>,
+    fn bare_hosted() -> Hosted {
+        Hosted {
+            made: std::sync::OnceLock::new(),
+            making: std::sync::Mutex::new(()),
+            layout: 0,
+            clear: None,
+            refused: std::sync::atomic::AtomicBool::new(false),
+            placed: std::sync::atomic::AtomicBool::new(false),
+            evented: std::sync::atomic::AtomicBool::new(false),
+            host_written: std::sync::atomic::AtomicBool::new(false),
+            locked: std::sync::atomic::AtomicBool::new(false),
+            casts: Box::new([]),
         }
-
-        let slot = Arc::new(Slot {
-            made: OnceLock::new(),
-            making: Mutex::new(()),
-        });
-        let inits = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(Barrier::new(8));
-
-        let handles: Vec<_> = (0..8)
-            .map(|_| {
-                let slot = slot.clone();
-                let inits = inits.clone();
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    let val = if let Some(v) = slot.made.get() {
-                        v
-                    } else {
-                        let _g = slot.making.lock().unwrap();
-                        if let Some(v) = slot.made.get() {
-                            v
-                        } else {
-                            let id = inits.fetch_add(1, Ordering::Relaxed) + 1;
-                            let _ = slot.made.set(Arc::new(id));
-                            slot.made.get().unwrap()
-                        }
-                    };
-                    **val
-                })
-            })
-            .collect();
-
-        for h in handles {
-            assert_eq!(h.join().unwrap(), 1);
-        }
-        assert_eq!(inits.load(Ordering::Relaxed), 1);
-
-        let mut owned = Arc::try_unwrap(slot).ok().unwrap();
-        let taken = owned.made.take();
-        assert_eq!(taken.as_deref(), Some(&1));
-        assert!(owned.made.get().is_none());
     }
 
+    /// A `Hosted` shared between the test's threads.
+    struct Shared(Hosted);
+    // SAFETY: the test's `Hosted` never holds a host copy (no D3D12 object);
+    // only its lock, `OnceLock` and atomics are touched.
+    unsafe impl Sync for Shared {}
+
+    /// A reader that does not make a copy waits out a making in flight
+    /// (`texevents::lock_written` relies on it): it returns only once the
+    /// maker lets `making` go.
     #[test]
-    #[ignore]
-    fn bench_hosted_and_placed_table_multithreaded() {
-        use std::collections::BTreeMap;
-        use std::hint::black_box;
-        use std::sync::{Arc, Barrier, Mutex, OnceLock, RwLock};
-        use std::time::Instant;
+    fn settled_waits_for_a_making_in_flight() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let shared = Shared(bare_hosted());
+        let released = AtomicBool::new(false);
+        let making = shared.0.making.lock().unwrap();
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let none = shared.0.settled().is_none();
+                (none, released.load(SeqCst))
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            released.store(true, SeqCst);
+            drop(making);
+            let (none, after) = reader.join().unwrap();
+            assert!(none);
+            assert!(after, "settled() returned while a making was in flight");
+        });
+    }
 
-        const THREADS: usize = 8;
-        const ITERS: usize = 500_000;
-
-        // 1. Hosted::made: Mutex<Option<Made>> vs OnceLock<Made>
-        let old_made = Arc::new(Mutex::new(Some((Arc::new(42u64), Some(Arc::new(99u64))))));
-        let b = Arc::new(Barrier::new(THREADS));
-        let t0 = Instant::now();
-        let hs: Vec<_> = (0..THREADS)
-            .map(|_| {
-                let m = old_made.clone();
-                let b = b.clone();
-                std::thread::spawn(move || {
-                    b.wait();
-                    let mut sum = 0u64;
-                    for _ in 0..ITERS {
-                        let pair = m.lock().unwrap().clone().unwrap();
-                        sum = sum.wrapping_add(*pair.0);
-                    }
-                    black_box(sum);
-                })
-            })
-            .collect();
-        for h in hs {
-            h.join().unwrap();
-        }
-        let old_hosted_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        let new_made = Arc::new(OnceLock::new());
-        let _ = new_made.set((Arc::new(42u64), Some(Arc::new(99u64))));
-        let b = Arc::new(Barrier::new(THREADS));
-        let t0 = Instant::now();
-        let hs: Vec<_> = (0..THREADS)
-            .map(|_| {
-                let m = new_made.clone();
-                let b = b.clone();
-                std::thread::spawn(move || {
-                    b.wait();
-                    let mut sum = 0u64;
-                    for _ in 0..ITERS {
-                        let pair = m.get().unwrap();
-                        sum = sum.wrapping_add(*pair.0);
-                    }
-                    black_box(sum);
-                })
-            })
-            .collect();
-        for h in hs {
-            h.join().unwrap();
-        }
-        let new_hosted_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        // 2. PLACED_TEXTURES: Mutex<BTreeMap<(u64, [u32; 14]), usize>> vs RwLock<PlacedTable>
-        const ENTRIES: usize = 8_192;
-        let mut old_map = BTreeMap::new();
-        let mut new_table = PlacedTable::default();
-        let mut keys = Vec::with_capacity(ENTRIES);
-        for i in 0..ENTRIES {
-            let addr = 0x1_0000_0000u64 + (i as u64) * 0x10000;
-            let mut desc = [0u32; 14];
-            desc[0] = 3;
-            desc[2] = 512 + (i as u32 % 4) * 256;
-            desc[4] = 71;
-            old_map.insert((addr, desc), i + 1);
-            new_table.insert(addr, desc, i + 1);
-            keys.push((addr, desc));
-        }
-        let keys = Arc::new(keys);
-        let old_map = Arc::new(Mutex::new(old_map));
-        let new_table = Arc::new(RwLock::new(new_table));
-
-        let b = Arc::new(Barrier::new(THREADS));
-        let t0 = Instant::now();
-        let hs: Vec<_> = (0..THREADS)
-            .map(|tid| {
-                let m = old_map.clone();
-                let keys = keys.clone();
-                let b = b.clone();
-                std::thread::spawn(move || {
-                    b.wait();
-                    let mut sum = 0usize;
-                    for i in 0..(ITERS / 2) {
-                        let k = &keys[(i * 7 + tid * 31) % ENTRIES];
-                        let guard = m.lock().unwrap();
-                        if let Some(&v) = guard.get(k) {
-                            sum = sum.wrapping_add(v);
-                        }
-                    }
-                    black_box(sum);
-                })
-            })
-            .collect();
-        for h in hs {
-            h.join().unwrap();
-        }
-        let old_placed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        let b = Arc::new(Barrier::new(THREADS));
-        let t0 = Instant::now();
-        let hs: Vec<_> = (0..THREADS)
-            .map(|tid| {
-                let m = new_table.clone();
-                let keys = keys.clone();
-                let b = b.clone();
-                std::thread::spawn(move || {
-                    b.wait();
-                    let mut sum = 0usize;
-                    for i in 0..(ITERS / 2) {
-                        let (addr, ref desc) = keys[(i * 7 + tid * 31) % ENTRIES];
-                        let guard = m.read().unwrap();
-                        if let Some(v) = guard.get(addr, desc) {
-                            sum = sum.wrapping_add(v);
-                        }
-                    }
-                    black_box(sum);
-                })
-            })
-            .collect();
-        for h in hs {
-            h.join().unwrap();
-        }
-        let new_placed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        eprintln!(
-            "Hosted::made (8t x {ITERS}): Mutex+ArcClone {old_hosted_ms:.2} ms -> OnceLock ref {new_hosted_ms:.2} ms ({:.1}x)",
-            old_hosted_ms / new_hosted_ms.max(0.001)
-        );
-        eprintln!(
-            "PLACED_TEXTURES (8t x {}, {ENTRIES} entries): Mutex<BTreeMap> {old_placed_ms:.2} ms -> RwLock<PlacedTable> {new_placed_ms:.2} ms ({:.1}x)",
-            ITERS / 2,
-            old_placed_ms / new_placed_ms.max(0.001)
-        );
+    /// With nothing in flight, `settled` neither blocks nor makes anything.
+    #[test]
+    fn settled_without_a_making_returns_at_once() {
+        let hosted = bare_hosted();
+        assert!(hosted.settled().is_none());
+        assert!(hosted.made.get().is_none());
+        assert!(hosted.making.try_lock().is_ok());
     }
 }
 
