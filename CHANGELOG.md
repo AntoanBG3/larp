@@ -4,7 +4,7 @@ Each Larkspur release is LarpCity's `main` at the commit named, plus the upstrea
 
 ## larkspur-v1.0.0 (2026-12-08)
 
-The first Larkspur release: LarpCity `main` at `9b3d8db` (2026-12-08) with 98 upstream pull requests that upstream has not merged, open or parked there.
+The first Larkspur release: LarpCity `main` at `9b3d8db` (2026-12-08) with 97 upstream pull requests that upstream has not merged, open or parked there.
 
 **Install:** extract `larkspur-v1.0.0-windows-UPDATE.zip` into the `Larp\` folder of a [LarpCity FULL package](https://github.com/larpcity/larp/releases) (the folder holding `configure.cmd`), replacing `bin\larp.exe` and `bin\shader-replace\` and adding `LarpLauncher.exe`. Saves, settings and caches stay. The first launch translates shaders again, so expect it to take longer. Check the zip against its `.sha256` file.
 
@@ -20,7 +20,7 @@ The first Larkspur release: LarpCity `main` at `9b3d8db` (2026-12-08) with 98 up
 - Console-only CPU instructions rewritten at load (Intel and older AMD CPUs): [#1386](https://github.com/larpcity/larp/pull/1386)
 - Frame rates above 60, or uncapped with `LARP_FRAME_RATE=uncap`: [#3480](https://github.com/larpcity/larp/pull/3480)
 - AMD cards no longer fill the driver's shader cache with unused pipelines: [#3349](https://github.com/larpcity/larp/pull/3349)
-- Cheaper ray-traced shadow rays: [#3765](https://github.com/larpcity/larp/pull/3765); fewer descriptor-heap flushes in the plane and sharpen passes: [#3728](https://github.com/larpcity/larp/pull/3728); less work per draw, submission and heap copy: [#3726](https://github.com/larpcity/larp/pull/3726), [#3753](https://github.com/larpcity/larp/pull/3753), [#3756](https://github.com/larpcity/larp/pull/3756), [#3774](https://github.com/larpcity/larp/pull/3774), [#3746](https://github.com/larpcity/larp/pull/3746)
+- Cheaper ray-traced shadow rays: [#3765](https://github.com/larpcity/larp/pull/3765); less work per draw, submission and heap copy: [#3726](https://github.com/larpcity/larp/pull/3726), [#3753](https://github.com/larpcity/larp/pull/3753), [#3756](https://github.com/larpcity/larp/pull/3756), [#3774](https://github.com/larpcity/larp/pull/3774), [#3746](https://github.com/larpcity/larp/pull/3746)
 - The title's list-recording threads on the better cores ([#3713](https://github.com/larpcity/larp/pull/3713)), and opt-in at the highest priority with `LARP_OPT_RECORD_PRIORITY=1` ([#3751](https://github.com/larpcity/larp/pull/3751))
 
 ### Smoothness and loading
@@ -80,4 +80,4 @@ Translations and docs ([#3736](https://github.com/larpcity/larp/pull/3736), [#37
 - Every worded setting choice the fork adds (`uncap`, `xess`) has a menu label, `uncap` in all 11 languages.
 
 ### Left out on purpose
-[#3571](https://github.com/larpcity/larp/pull/3571) (replaced by #3662), [#1509](https://github.com/larpcity/larp/pull/1509) (in #3145), [#1511](https://github.com/larpcity/larp/pull/1511) (same as #1967), and [#3462](https://github.com/larpcity/larp/pull/3462), [#1959](https://github.com/larpcity/larp/pull/1959), [#1232](https://github.com/larpcity/larp/pull/1232), [#615](https://github.com/larpcity/larp/pull/615) (written against older code), and three that would need their authors: [#3758](https://github.com/larpcity/larp/pull/3758) (a control-flow pass for the shader optimizer that does not yet fit #3145's passes), [#3769](https://github.com/larpcity/larp/pull/3769) (texture heap packing that changes the allocator shim incompatibly with #3662), [#3775](https://github.com/larpcity/larp/pull/3775) (a native keyboard and mouse system parallel to the input and prompt changes carried here).
+[#3571](https://github.com/larpcity/larp/pull/3571) (replaced by #3662), [#1509](https://github.com/larpcity/larp/pull/1509) (in #3145), [#1511](https://github.com/larpcity/larp/pull/1511) (same as #1967), and [#3462](https://github.com/larpcity/larp/pull/3462), [#1959](https://github.com/larpcity/larp/pull/1959), [#1232](https://github.com/larpcity/larp/pull/1232), [#615](https://github.com/larpcity/larp/pull/615) (written against older code), [#3728](https://github.com/larpcity/larp/pull/3728) (its new buffer-slot tests crashed the Windows test run with an access violation; reverted until it is fixed upstream), and three that would need their authors: [#3758](https://github.com/larpcity/larp/pull/3758) (a control-flow pass for the shader optimizer that does not yet fit #3145's passes), [#3769](https://github.com/larpcity/larp/pull/3769) (texture heap packing that changes the allocator shim incompatibly with #3662), [#3775](https://github.com/larpcity/larp/pull/3775) (a native keyboard and mouse system parallel to the input and prompt changes carried here).

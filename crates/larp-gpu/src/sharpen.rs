@@ -415,24 +415,8 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
     let constants = config(strength, width, height, hdr);
-    let dynamic = state.alloc_dynamic_views(2);
-    let (cpu_0, cpu_1, table_gpu, fallback) = match dynamic {
-        Some((cpu_start, gpu_start, step)) => (
-            cpu_start,
-            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start.ptr + step as usize },
-            gpu_start,
-            false,
-        ),
-        None => {
-            let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
-            (
-                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize },
-                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + 1) * pass.step) as usize },
-                D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) },
-                true,
-            )
-        }
-    };
+    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: desc.Format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -458,34 +442,26 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
     let l = &list.list;
-    // SAFETY: an open list; slots of the bound title heap or our heap; the
-    // output, live, and our texture, which the list keeps; root signature and
-    // pipeline, live as long as the process; constants of the root signature's count.
+    // SAFETY: an open list; slots of our heap; the output, live, and our
+    // texture, which the list keeps; our heap, root signature and pipeline,
+    // live as long as the process; constants of the root signature's count.
     unsafe {
-        host.device.CreateShaderResourceView(&copy, Some(&read), cpu_0);
-        crate::shows::wrote(cpu_0, Some(&copy), "as NIS's view of its copy of the upscaled picture");
-        host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu_1);
-        crate::shows::wrote(cpu_1, Some(output), "as NIS's view of the upscaled picture");
+        host.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
+        crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
+        host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
+        crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
         crate::barriers::record_textures(l, &[output_there, copy_there]);
         l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
         crate::barriers::record_textures(l, &[output_back, copy_back]);
-        if fallback {
-            l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        } else {
-            state.ensure_title_heaps(list);
-        }
+        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
-        l.SetComputeRootDescriptorTable(1, table_gpu);
+        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
     }
     list.keep(&copy);
-    if fallback {
-        state.foreign_heaps_and_roots_lost(list);
-    } else {
-        state.host_compute_lost();
-    }
+    state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
 }
 
