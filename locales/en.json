@@ -206,6 +206,7 @@
         "menu.choice.ultra": "ultra",
         "menu.choice.ultra_performance": "ultra performance",
         "menu.choice.ultra_quality": "ultra quality",
+        "menu.choice.uncapped": "Uncapped",
         "menu.default.dlss_or_fsr": "DLSS where the card has it, else FSR",
         "menu.effect.env": "Fixed by {0}={1} in the environment; the file's value is not used.",
         "menu.effect.now": "Takes effect at once.",

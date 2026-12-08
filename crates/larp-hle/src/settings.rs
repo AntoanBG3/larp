@@ -396,6 +396,7 @@ fn choice_key(text: &str) -> Option<&'static str> {
         "ultra" => "menu.choice.ultra",
         "native" => "menu.choice.native",
         "ultra quality" => "menu.choice.ultra_quality",
+        "uncap" => "menu.choice.uncapped",
         "quality" => "menu.choice.quality",
         "balanced" => "menu.choice.balanced",
         "performance" => "menu.choice.performance",
@@ -1425,7 +1426,7 @@ mod tests {
         // Shown as they are: numbers, ratios, resolutions, multipliers, the
         // upscalers' and generators' names, and language tags.
         let shown_as_is = [
-            "dlss", "fsr", "dittosr", "ditto", "mvfg", "de", "en", "es", "fr", "it", "pl", "pt-BR", "ru",
+            "dlss", "fsr", "dittosr", "ditto", "mvfg", "xess", "de", "en", "es", "fr", "it", "pl", "pt-BR", "ru",
             "tr", "zh-CN", "zh-TW",
         ];
         for setting in larp_game::settings::SETTINGS {
@@ -1436,7 +1437,7 @@ mod tests {
                     continue;
                 }
                 assert!(
-                    choice_key(text).is_some(),
+                    super::choice_key(text).is_some(),
                     "{}: choice {text:?} has no menu.choice key",
                     setting.key
                 );

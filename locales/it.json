@@ -206,6 +206,7 @@
         "menu.choice.ultra": "ultra",
         "menu.choice.ultra_performance": "ultra prestazioni",
         "menu.choice.ultra_quality": "ultra qualità",
+        "menu.choice.uncapped": "Illimitato",
         "menu.default.dlss_or_fsr": "DLSS dove la scheda lo supporta, altrimenti FSR",
         "menu.effect.env": "Fissato da {0}={1} nell'ambiente; il valore del file non viene usato.",
         "menu.effect.now": "Ha effetto subito.",
