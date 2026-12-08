@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 /// translation/replacement, or pipeline blob naming (either runtime-only or
 /// captured directly by `translation_settings()` / `Parts`).
 const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
+    ("removal", "Larkspur (larpcity/larp#1956): device-removal monitor and fail-stop exit; runtime only"),
+    ("cache_clean", "Larkspur (larpcity/larp#578): prunes stale cache folders against shader_cache::build()'s digest; names nothing a blob or PSO depends on"),
+    ("ambient", "Larkspur (larpcity/larp#3083): recognizes one compute program and adds a runtime lighting pass after it; no PSO description or translation change"),
     ("askwhy", "stall diagnostics and GPU hang wait reporting"),
     ("barriers", "runtime resource state transition emission on command lists"),
     ("bufobj", "buffer allocation and GPU address placement, not PSO descriptions"),
@@ -569,6 +572,8 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         ("set_view_heap_limit", "view_heap_limit"),
         ("set_view_title_limit", "view_title_limit"),
         ("set_host_max_wave", "host_uses_wave32"),
+        ("set_host_hw_f16_rtz", "host_uses_hw_f16_rtz"),
+        ("set_host_native_fp16", "native_fp16_enabled"),
     ]);
     let manifest_text = std::fs::read_to_string(src.join("pipeline/manifest.rs")).unwrap();
     let fn_start = manifest_text

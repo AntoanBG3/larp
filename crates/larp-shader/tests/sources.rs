@@ -69,7 +69,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
 
 #[test]
 fn manifest_sources_covers_every_non_test_and_data_file_once() {
-    let excluded = ["emit/buffer_tests.rs", "emit/host.rs", "emit/validator.rs"];
+    let excluded = ["emit/buffer_tests.rs", "emit/folded_tests.rs", "emit/host.rs", "emit/validator.rs"];
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     rust_files(&src, &mut files);
