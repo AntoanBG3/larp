@@ -491,7 +491,7 @@ fn unspill(
             offset: list[i].offset,
             encoding,
             opcode,
-            words: vec![word],
+            words: gfx10::Words::new(&[word]),
             vgpr_base: (0, 0),
         };
     };
