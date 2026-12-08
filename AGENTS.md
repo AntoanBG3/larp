@@ -18,7 +18,7 @@ Larkspur is a personal fork of `larpcity/larp`. It follows upstream `main` and c
 
 ## Releasing
 1. Add a `## larkspur-vX.Y.Z (date)` section at the top of `CHANGELOG.md`: the upstream commit the release is on, and what it carries.
-2. Make sure CI passed on `main`, then tag that commit `larkspur-vX.Y.Z` and push the tag.
+2. Make sure CI passed on `main`, then either push a `larkspur-vX.Y.Z` tag on that commit, or run the **Release** workflow from the Actions tab on `main` with the version (`vX.Y.Z`), which makes the tag.
 3. `.github/workflows/release.yml` tests, builds (the window title names the version), packages `bin\larp.exe` and `bin\shader-replace\` as `larkspur-vX.Y.Z-windows-UPDATE.zip` with its SHA-256, and publishes the release with that changelog section as its notes.
 
 ## Before pushing

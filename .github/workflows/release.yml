@@ -1,13 +1,19 @@
 name: Release
 
-# Builds and publishes a Larkspur release when a `larkspur-v*` tag is pushed:
-# larp.exe and the compiled replacement shaders, as a zip to extract over a
-# LarpCity FULL package's Larp\ folder. The notes are the tag's section of
-# CHANGELOG.md.
+# Builds and publishes a Larkspur release: larp.exe and the compiled
+# replacement shaders, as a zip to extract over a LarpCity FULL package's
+# Larp\ folder, with the tag's section of CHANGELOG.md as the notes.
+# Runs when a `larkspur-v*` tag is pushed, or from the Actions tab (Run
+# workflow, with the version), which makes the tag on the commit it runs for.
 
 on:
   push:
     tags: ['larkspur-v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, as in CHANGELOG.md without the prefix (e.g. v1.0.0)'
+        required: true
 
 permissions:
   contents: write
@@ -30,8 +36,18 @@ jobs:
       - name: Version from the tag
         id: version
         shell: bash
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
         run: |
-          tag="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="larkspur-${VERSION_INPUT}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if ! [[ "$tag" =~ ^larkspur-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::not a release tag: $tag"
+            exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#larkspur-}" >> "$GITHUB_OUTPUT"
 
@@ -74,8 +90,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${{ steps.version.outputs.tag }}"
+          # A pushed tag is used as it is; from the Actions tab the tag is made here.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            where=(--target "$GITHUB_SHA")
+          else
+            where=(--verify-tag)
+          fi
           gh release create "$tag" \
             "$tag-windows-UPDATE.zip" "$tag-windows-UPDATE.zip.sha256" \
             --title "Larkspur ${{ steps.version.outputs.version }}" \
             --notes-file notes.md \
-            --verify-tag
+            "${where[@]}"
