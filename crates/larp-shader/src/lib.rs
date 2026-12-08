@@ -52,6 +52,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
+        include_str!("emit/barrier_loops.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
@@ -100,6 +101,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_EDGE_FLAGS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_NV_WAVE64",
+    "LARP_SHADER_BARRIER_LOOPS",
     "LARP_SHADER_OPT",
     "LARP_WAVE_FOLDED",
     "LARP_WAVE_FOLDED_ONLY",
@@ -121,3 +123,11 @@ pub fn nv_wave64() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_SHADER_NV_WAVE64").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `LARP_SHADER_BARRIER_LOOPS=1` (VIctory 12-08, from RicerBoy/DropItLikeItsHot 07203181, #92;
+/// off by default, keyed by [`SWITCHES`]): a console wave64 compute program on a host of 32-lane
+/// waves whose split form has a group barrier in a loop the two halves may leave at different
+/// rounds takes the exact lane-pairs form instead (`emit::barrier_loops`). Read once.
+pub fn barrier_loops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHADER_BARRIER_LOOPS").is_ok_and(|v| v.trim() == "1"))
+}
