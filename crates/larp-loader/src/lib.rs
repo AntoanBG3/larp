@@ -24,7 +24,7 @@
 mod console_insn;
 mod console_insn_rewrite;
 mod crash;
-mod detour;
+pub mod detour;
 mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;
