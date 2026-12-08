@@ -20,7 +20,7 @@ For a bug report, run `.\bin\larp.exe zip-logs` and keep the archive it makes in
 
 ## What Larkspur adds
 
-Each item is an upstream pull request, applied as one commit so it can be reverted on its own.
+Each item is an upstream pull request, open or parked there, applied as one commit so it can be reverted on its own.
 
 **Frame rate**
 - Narrower GPU sync points instead of whole-GPU flushes ([#3569](https://github.com/larpcity/larp/pull/3569), [#1485](https://github.com/larpcity/larp/pull/1485))
@@ -37,10 +37,13 @@ Each item is an upstream pull request, applied as one commit so it can be revert
 - Faster first-launch shader translation ([#3426](https://github.com/larpcity/larp/pull/3426))
 - Crash-safe pipeline cache storage ([#2884](https://github.com/larpcity/larp/pull/2884))
 - Three swap-chain buffers when Reflex is off ([#1962](https://github.com/larpcity/larp/pull/1962))
+- Lighter CPU paths for fences, descriptors, shadow copies, memory tracking and ray tracing ([#1803](https://github.com/larpcity/larp/pull/1803), [#1799](https://github.com/larpcity/larp/pull/1799), [#1787](https://github.com/larpcity/larp/pull/1787), [#1798](https://github.com/larpcity/larp/pull/1798), [#1780](https://github.com/larpcity/larp/pull/1780), [#1766](https://github.com/larpcity/larp/pull/1766), [#1796](https://github.com/larpcity/larp/pull/1796))
+- Audio decoding over several threads when one falls behind: `LARP_XMA_THREADS=2` or more ([#1307](https://github.com/larpcity/larp/pull/1307))
 
 **Picture**
 - Fast camera turns no longer smear or double under DLSS, FSR and frame generation ([#3362](https://github.com/larpcity/larp/pull/3362))
 - Lit interiors on cards without DXR 1.1, such as the GTX 1660 ([#3083](https://github.com/larpcity/larp/pull/3083))
+- No more stair-step edges on see-through shadows on NVIDIA ([#2549](https://github.com/larpcity/larp/pull/2549))
 - DittoSR frame generation up to 5x ([#2340](https://github.com/larpcity/larp/pull/2340)); Intel XeSS frame generation, experimental ([#3472](https://github.com/larpcity/larp/pull/3472))
 
 **Game and input**
@@ -49,6 +52,14 @@ Each item is an upstream pull request, applied as one commit so it can be revert
 - DualSense HD haptics over Bluetooth ([#3351](https://github.com/larpcity/larp/pull/3351))
 - Smoother first-person view using the game's own transitions ([#2767](https://github.com/larpcity/larp/pull/2767))
 - Achievement progress kept offline in `achievements.txt` ([#3313](https://github.com/larpcity/larp/pull/3313))
+- The pause menu's Exit Game quits to the desktop ([#613](https://github.com/larpcity/larp/pull/613))
+- Discord Rich Presence, off unless `LARP_DISCORD_APP_ID` is set ([#1822](https://github.com/larpcity/larp/pull/1822))
+
+**Stability and cache**
+- A crash on game objects with an empty child slot is skipped over ([#1475](https://github.com/larpcity/larp/pull/1475))
+- A GPU device removal ends the run at once with a full log instead of hanging ([#1956](https://github.com/larpcity/larp/pull/1956))
+- Shader caches from older builds are pruned on upgrade; `larp.exe clean-cache` clears them by hand ([#578](https://github.com/larpcity/larp/pull/578))
+- Share shader recordings and precompile them ahead of play: `larp.exe shaders export`, `import`, `precompile` ([#530](https://github.com/larpcity/larp/pull/530))
 
 **Opt-in experiments:** exact wave64 shaders on NVIDIA (`LARP_WAVE_FOLDED=1`, [#3329](https://github.com/larpcity/larp/pull/3329)), native half-precision math ([#3600](https://github.com/larpcity/larp/pull/3600), [#1512](https://github.com/larpcity/larp/pull/1512)), faster ray-tracing structure builds (`LARP_RT_FAST_BUILD_TLAS=1`, [#2814](https://github.com/larpcity/larp/pull/2814)).
 
