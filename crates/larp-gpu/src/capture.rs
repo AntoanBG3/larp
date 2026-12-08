@@ -1864,6 +1864,9 @@ mod probe_shape_tests {
             assert!(probeable(format, 1, TEXTURE2D, 1920, 1080), "format {format}");
             assert!(probeable(format, 1, TEXTURE2D, 64, 64), "format {format} at 64x64");
         }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Texel, photo_rows, png};
