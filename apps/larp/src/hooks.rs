@@ -1900,6 +1900,7 @@ fn camera() -> Option<larp_hle::dlssfg::Camera> {
                 ((record + v.motion_previous_projection + 20) as *const f32).read_volatile(),
             ],
         });
+        larp_hle::discord::note_camera_pos([matrix[3][0], matrix[3][1], matrix[3][2]]);
         Some(larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect, motion_previous })
     }
 }
