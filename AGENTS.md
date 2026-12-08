@@ -11,10 +11,15 @@ Larkspur is a personal fork of `larpcity/larp`. It follows upstream `main` and c
 - **Locales:** every `locales/*.json` parses as UTF-8 JSON.
 
 ## Bringing in upstream work
-- Sync `main` with upstream by fast-forward only.
+- Bring in upstream `main` with a merge commit (Larkspur's `main` carries its own commits; never rebase or force-push it).
 - Apply each upstream pull request as **one commit**, authored by its original author, with `(larpcity/larp#N)` at the end of the subject. This keeps `git revert` and `git bisect` clean.
 - When two pull requests implement the same thing, keep one and say which in the commit message.
 - If an applied pull request causes a regression, revert it first instead of stacking fixes on top.
+
+## Releasing
+1. Add a `## larkspur-vX.Y.Z (date)` section at the top of `CHANGELOG.md`: the upstream commit the release is on, and what it carries.
+2. Make sure CI passed on `main`, then tag that commit `larkspur-vX.Y.Z` and push the tag.
+3. `.github/workflows/release.yml` tests, builds (the window title names the version), packages `bin\larp.exe` and `bin\shader-replace\` as `larkspur-vX.Y.Z-windows-UPDATE.zip` with its SHA-256, and publishes the release with that changelog section as its notes.
 
 ## Before pushing
 ```pwsh

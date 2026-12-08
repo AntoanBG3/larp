@@ -1,6 +1,6 @@
 # Setup, Quick Start & Save Migration Guide
 
-> This repository (**Larkspur**, a fork of [LarpCity](https://github.com/larpcity/larp)) holds only the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`): no game files, assets, or SDK DLLs. Get those runtime files from LarpCity's FULL release package, then swap in a `larp.exe` built from this repository.
+> This repository (**Larkspur**, a fork of [LarpCity](https://github.com/larpcity/larp)) holds only the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`): no game files, assets, or SDK DLLs. Get those runtime files from LarpCity's FULL release package, then extract a Larkspur `...-windows-UPDATE.zip` (from this fork's releases) into the same `Larp\` folder, or copy in a `larp.exe` and `shader-replace\` you built.
 
 ---
 

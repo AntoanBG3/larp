@@ -1,0 +1,81 @@
+name: Release
+
+# Builds and publishes a Larkspur release when a `larkspur-v*` tag is pushed:
+# larp.exe and the compiled replacement shaders, as a zip to extract over a
+# LarpCity FULL package's Larp\ folder. The notes are the tag's section of
+# CHANGELOG.md.
+
+on:
+  push:
+    tags: ['larkspur-v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & publish
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Version from the tag
+        id: version
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#larkspur-}" >> "$GITHUB_OUTPUT"
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: Build larp.exe
+        env:
+          LARP_BUILD: ${{ steps.version.outputs.version }}
+        run: cargo build --release -p larp
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.version.outputs.tag }}"
+          New-Item -ItemType Directory -Force pkg/bin | Out-Null
+          Copy-Item target/release/larp.exe pkg/bin/
+          Copy-Item -Recurse target/shader-replace pkg/bin/shader-replace
+          Compress-Archive -Path pkg/bin -DestinationPath "$tag-windows-UPDATE.zip"
+          (Get-FileHash "$tag-windows-UPDATE.zip" -Algorithm SHA256).Hash.ToLower() + "  $tag-windows-UPDATE.zip" |
+            Out-File -Encoding ascii "$tag-windows-UPDATE.zip.sha256"
+
+      - name: Release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          # The section whose heading names the tag, up to the next "## ".
+          awk -v tag="$tag" '
+            /^## / { if (found) exit; if (index($0, tag)) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::CHANGELOG.md has no section for $tag"
+            exit 1
+          fi
+
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          gh release create "$tag" \
+            "$tag-windows-UPDATE.zip" "$tag-windows-UPDATE.zip.sha256" \
+            --title "Larkspur ${{ steps.version.outputs.version }}" \
+            --notes-file notes.md \
+            --verify-tag

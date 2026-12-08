@@ -9,7 +9,7 @@ The program keeps upstream's names (`larp.exe`, the `Larp\` folder, `settings.in
 ## Getting started
 
 1. Download the **FULL** package from [LarpCity's releases](https://github.com/larpcity/larp/releases/latest). It carries the runtime files this repository cannot ship (DLSS, FSR, the D3D12 Agility SDK).
-2. Build `larp.exe` from this repository (below) and put it in `Larp\bin\`, replacing upstream's.
+2. Download the latest `larkspur-...-windows-UPDATE.zip` from [this fork's releases](../../releases/latest) and extract it into that `Larp\` folder, replacing `bin\larp.exe` and `bin\shader-replace\`. (Or build them yourself, below.)
 3. Run `configure.cmd` once and point it at your game folder.
 4. NVIDIA only, once, from an Administrator PowerShell in the `Larp\` folder: `.\bin\larp.exe nv-profile --mb 2048` (`--mb 1024` on 8 to 10 GB cards).
 5. Start `series-s.cmd` (8 to 12 GB of VRAM) or `series-x.cmd` (16 GB and up), and wait for the shader counter at the top to reach 100%. Input is held until it does.
@@ -20,7 +20,7 @@ For a bug report, run `.\bin\larp.exe zip-logs` and keep the archive it makes in
 
 ## What Larkspur adds
 
-Each item is an upstream pull request, open or parked there, applied as one commit so it can be reverted on its own.
+Each item is an upstream pull request, open or parked there, applied as one commit so it can be reverted on its own. [CHANGELOG.md](CHANGELOG.md) lists what each release carries.
 
 **Frame rate**
 - Narrower GPU sync points instead of whole-GPU flushes ([#3569](https://github.com/larpcity/larp/pull/3569), [#1485](https://github.com/larpcity/larp/pull/1485))
@@ -79,7 +79,7 @@ cargo test --workspace
 cargo build --release -p larp
 ```
 
-Copy `target\release\larp.exe` into `Larp\bin\`. To run it in place instead, see [running a source build](docs/setup-and-quickstart.md#6-running-a-source-build-in-place) and the `LARP_DLSS_PATH` / `LARP_FSR_PATH` switches. `larp.exe` needs the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+Copy `target\release\larp.exe` into `Larp\bin\`, and `target\shader-replace\` over `Larp\bin\shader-replace\`. To run it in place instead, see [running a source build](docs/setup-and-quickstart.md#6-running-a-source-build-in-place) and the `LARP_DLSS_PATH` / `LARP_FSR_PATH` switches. `larp.exe` needs the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 
 ## Credits and license
 
