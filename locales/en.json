@@ -274,7 +274,7 @@
         "setting.exposure.label": "Exposure (EV)",
         "setting.first_person.about": "The view from the character's eyes, on foot and driving. F7 and the title's camera prompt switch it too. Game build 1.0.2.1 only.",
         "setting.first_person.label": "First-person view",
-        "setting.frame_generation.about": "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        "setting.frame_generation.about": "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR makes one, DittoSR up to four). Needs DLSS, FSR or DittoSR upscaling.",
         "setting.frame_generation.label": "Frame generation",
         "setting.frame_generator.about": "Choose DLSS, FSR, MVFG, DittoSR or native Intel XeSS frame generation. XeSS supports 2x to 4x with the installed multi-frame runtime. Switching to or from XeSS takes effect after restarting; its multiplier and off switch work immediately.",
         "setting.frame_generator.label": "Frame generator",
