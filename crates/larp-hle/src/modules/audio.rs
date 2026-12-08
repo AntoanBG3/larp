@@ -873,7 +873,7 @@ impl Xma {
         });
         slot.state.store(SLOT_ACTIVE, Ordering::Release);
         drop(voice);
-        wake_decoder();
+        wake_decoder(index);
     }
 
     fn disable(&self, index: u32) {
@@ -927,20 +927,34 @@ impl Xma {
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
         drop(taken);
-        wake_decoder();
+        wake_decoder(index);
     }
 
     /// Fill enabled contexts one block per round, releasing the voice's
-    /// lock between blocks. Reuse the worker's list between passes.
+    /// lock between blocks. Reuse the worker's list between passes. (The
+    /// decoder threads call `pump_shard`; this is the one-thread pass the
+    /// tests drive.)
+    #[cfg(test)]
     fn pump(&self, busy: &mut Vec<u32>) {
+        self.pump_shard(busy, 0, 1);
+    }
+
+    /// `pump` over the share of the contexts one of `shards` decoder threads
+    /// fills (`shard_indices`): with `LARP_XMA_THREADS` above one, no context
+    /// is filled by two threads, and each share keeps the one-block-per-round
+    /// order. A slot's `voice` and `ring` locks are its own, and the title's
+    /// commands already take them from other threads, so the shares need
+    /// nothing more between them.
+    fn pump_shard(&self, busy: &mut Vec<u32>, shard: usize, shards: usize) {
         if self.array == 0 {
             return;
         }
         let start = Instant::now();
         busy.clear();
-        busy.extend((0..self.slots.len() as u32).filter(|&i| {
-            self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE
-        }));
+        busy.extend(
+            shard_indices(self.slots.len(), shard, shards)
+                .filter(|&i| self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE),
+        );
         let mut active = 0;
         let mut first = true;
         while !busy.is_empty() {
@@ -978,9 +992,16 @@ impl Xma {
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            tracing::debug!(active, shard, ms = took.as_millis(), "slow XMA decoding pass");
         }
     }
+}
+
+/// The contexts, of `len`, that decoder thread `shard` of `shards` fills:
+/// those whose index is `shard` modulo `shards` (all of them for one thread).
+fn shard_indices(len: usize, shard: usize, shards: usize) -> impl Iterator<Item = u32> {
+    let shards = shards.max(1);
+    (0..len as u32).filter(move |&index| index as usize % shards == shard)
 }
 
 /// Decode and publish at most one output block. The mixer can advance its
@@ -1229,74 +1250,163 @@ fn voice_log(xma: &Xma) {
     }
 }
 
-/// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from. The thread runs at
-/// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
-/// helper and submission threads run above normal too
+/// Starts the decoding threads on the first enabled voice, and has the one
+/// that fills context `index` fill rings now: a voice just enabled or read
+/// from. The threads run at `LARP_XMA_PRIORITY=<-2..2>` (not given: above
+/// normal). The GPU's helper and submission threads run above normal too
 /// (`LARP_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
 /// threads starved the decoder: a voice's output ring ran dry under a
 /// submission's load and the audio lagged and stuttered (#1970). At the
 /// helpers' level it takes its turn again; a user of many cores who
-/// rather keeps the decoder out of the way of everything sets 0. If the
-/// thread does not start, the log says so and there is nothing to wake.
-fn wake_decoder() {
-    static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
-    static PARKED: AtomicBool = AtomicBool::new(false);
-    static DIRTY: AtomicBool = AtomicBool::new(false);
-    let Some(thread) = DECODER.get_or_init(|| {
+/// rather keeps the decoder out of the way of everything sets 0.
+///
+/// `LARP_XMA_THREADS=<1..16>` (not given: 1, one thread for every context)
+/// splits the contexts between that many threads (`xma_threads`); those
+/// that start share all of them (`start_decoders`).
+fn wake_decoder(index: u32) {
+    let decoders = DECODERS.get_or_init(|| {
         let priority = std::env::var("LARP_XMA_PRIORITY")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
             .map_or(1, |p| p.clamp(-2, 2));
-        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
-        decoder_thread(std::thread::Builder::new()
-            .name("larp XMA decoder".into())
-            .spawn(move || {
-                #[cfg(windows)]
-                if priority != 0 {
-                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                }
-                let mut busy = Vec::new();
-                loop {
-                    DIRTY.store(false, Ordering::SeqCst);
-                    #[cfg(feature = "diagnostics")]
-                    voice_log(&xma());
-                    xma().pump(&mut busy);
-                    if DIRTY.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    PARKED.store(true, Ordering::SeqCst);
-                    if !DIRTY.load(Ordering::SeqCst) {
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
-                    }
-                    PARKED.store(false, Ordering::Release);
-                }
-            }))
-    }) else {
-        return;
-    };
-    DIRTY.store(true, Ordering::SeqCst);
-    if PARKED.load(Ordering::SeqCst) && PARKED.swap(false, Ordering::AcqRel) {
-        thread.unpark();
+        let threads = xma_threads();
+        tracing::info!(priority, threads, "XMA decoder: thread (LARP_XMA_PRIORITY)");
+        start_decoders(threads, |shard| spawn_decoder(shard, threads, priority))
+    });
+    if let Some(decoder) = decoder_for(decoders, index) {
+        decoder.wake();
     }
 }
 
-/// The decoder thread `spawned`, if it started. One that did not start is
-/// logged, and nothing takes its place: it used to be the calling thread,
-/// which never decodes, so every XMA voice stayed silent without a word.
-fn decoder_thread<T>(
-    spawned: std::io::Result<std::thread::JoinHandle<T>>,
-) -> Option<std::thread::Thread> {
-    match spawned {
-        Ok(handle) => Some(handle.thread().clone()),
-        Err(error) => {
-            tracing::error!(%error, "XMA decoder thread did not start: XMA voices stay silent");
-            None
+/// One decoder thread and its wake flags: `dirty` says work came since its
+/// last pass, `parked` that it sleeps. A wake sets `dirty` and unparks only
+/// a parked thread, so a busy thread goes round again at once and an idle
+/// one is not woken twice (the single decoder's scheme, #1970).
+struct Decoder {
+    thread: std::thread::Thread,
+    flags: std::sync::Arc<WakeFlags>,
+}
+
+#[derive(Default)]
+struct WakeFlags {
+    dirty: AtomicBool,
+    parked: AtomicBool,
+}
+
+impl Decoder {
+    fn wake(&self) {
+        self.flags.dirty.store(true, Ordering::SeqCst);
+        if self.flags.parked.load(Ordering::SeqCst) && self.flags.parked.swap(false, Ordering::AcqRel) {
+            self.thread.unpark();
         }
     }
+}
+
+/// The decoder threads that started, by share: thread `s` of them fills
+/// `shard_indices(_, s, len)`. Set once every thread asked for has been
+/// tried, and the threads decode only once it is, so the shares are always
+/// those of the threads that run.
+static DECODERS: OnceLock<Vec<Decoder>> = OnceLock::new();
+
+/// Starts `wanted` decoder threads with `spawn`, given the share the thread
+/// is to fill. The threads that start take the shares 0, 1, ... in turn:
+/// one that does not start leaves its contexts to the others rather than
+/// to no one, and with only one started it fills them all, as before
+/// `LARP_XMA_THREADS`. With none, no voice is decoded, which the log says.
+fn start_decoders<T>(wanted: usize, mut spawn: impl FnMut(usize) -> std::io::Result<T>) -> Vec<T> {
+    let mut started = Vec::with_capacity(wanted);
+    for attempt in 0..wanted {
+        match spawn(started.len()) {
+            Ok(decoder) => started.push(decoder),
+            Err(error) => tracing::error!(attempt, %error, "XMA decoder thread did not start"),
+        }
+    }
+    if started.is_empty() {
+        tracing::error!(wanted, "no XMA decoder thread started: XMA voices stay silent");
+    } else if started.len() < wanted {
+        tracing::warn!(
+            wanted,
+            started = started.len(),
+            "XMA decoder: the threads that started share every context"
+        );
+    }
+    started
+}
+
+/// The decoder thread that fills context `index`: none when none started.
+fn decoder_for<T>(decoders: &[T], index: u32) -> Option<&T> {
+    decoders.get(index as usize % decoders.len().max(1))
+}
+
+/// Decoder threads: `LARP_XMA_THREADS=<1..16>`, 1 when not given. One
+/// thread decodes every voice in turn, and on a CPU of many slower cores it
+/// can fall behind when many voices play at once (robotic, stuttering
+/// audio) while other cores stay idle; more threads each fill their own
+/// share of the contexts (`shard_indices`).
+fn xma_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("LARP_XMA_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(1, |n| n.clamp(1, 16))
+    })
+}
+
+/// One decoder thread, of the `threads` asked for: fills its share of the
+/// contexts each time it is woken, and at least every 2 ms, once the
+/// threads that started are known (`DECODERS`). Named as before when it is
+/// the only one.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn spawn_decoder(
+    shard: usize,
+    threads: usize,
+    priority: i32,
+) -> std::io::Result<Decoder> {
+    let flags = std::sync::Arc::new(WakeFlags::default());
+    let own = std::sync::Arc::clone(&flags);
+    let name = if threads == 1 {
+        "larp XMA decoder".to_string()
+    } else {
+        format!("larp XMA decoder {shard}")
+    };
+    std::thread::Builder::new()
+        .name(name)
+        .spawn(move || {
+            #[cfg(windows)]
+            if priority != 0 {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                // SAFETY: this thread's own priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+            }
+            // Until every thread asked for has been tried, the shares are
+            // not known: fewer may have started.
+            let shards = loop {
+                if let Some(decoders) = DECODERS.get() {
+                    break decoders.len();
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(2));
+            };
+            let mut busy = Vec::new();
+            loop {
+                own.dirty.store(false, Ordering::SeqCst);
+                #[cfg(feature = "diagnostics")]
+                if shard == 0 {
+                    voice_log(&xma());
+                }
+                xma().pump_shard(&mut busy, shard, shards);
+                if own.dirty.load(Ordering::Acquire) {
+                    continue;
+                }
+                own.parked.store(true, Ordering::SeqCst);
+                if !own.dirty.load(Ordering::SeqCst) {
+                    // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                    std::thread::park_timeout(std::time::Duration::from_millis(2));
+                }
+                own.parked.store(false, Ordering::Release);
+            }
+        })
+        .map(|handle| Decoder { thread: handle.thread().clone(), flags })
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -2433,6 +2543,247 @@ mod tests {
         ApuFree(input);
     }
 
+    /// Every context is filled by exactly one decoder thread, whatever the
+    /// number of threads; a single thread fills all of them, in order.
+    #[test]
+    fn decoder_threads_share_every_context_once() {
+        for len in [0usize, 1, 7, 256] {
+            for shards in 1..=16usize {
+                let mut seen = vec![0u32; len];
+                for shard in 0..shards {
+                    for index in shard_indices(len, shard, shards) {
+                        seen[index as usize] += 1;
+                    }
+                }
+                assert!(seen.iter().all(|&n| n == 1), "{len} contexts, {shards} threads");
+            }
+        }
+        assert!(shard_indices(5, 0, 1).eq(0..5));
+        assert!(shard_indices(5, 0, 0).eq(0..5), "no threads is taken as one");
+    }
+
+    /// A decoder thread that does not start leaves its contexts to the
+    /// threads that did: they take the shares 0, 1, ... in turn, so every
+    /// context is still filled by one of them, and the thread a context's
+    /// command wakes is the one that fills it. With none started, none is
+    /// woken.
+    #[test]
+    fn decoder_threads_that_do_not_start_leave_no_context_behind() {
+        // A "thread" here is the share it was given; the attempts in
+        // `failing` do not start.
+        fn start(wanted: usize, failing: &[usize]) -> Vec<usize> {
+            let mut attempt = 0;
+            start_decoders(wanted, |shard| {
+                attempt += 1;
+                if failing.contains(&(attempt - 1)) {
+                    Err(std::io::Error::other("injected"))
+                } else {
+                    Ok(shard)
+                }
+            })
+        }
+        assert_eq!(start(4, &[]), [0, 1, 2, 3]);
+        let cases: [(usize, &[usize]); 5] =
+            [(1, &[]), (2, &[1]), (4, &[0]), (4, &[1, 2]), (16, &[0, 3, 5, 15])];
+        for (wanted, failing) in cases {
+            let started = start(wanted, failing);
+            assert_eq!(started.len(), wanted - failing.len());
+            assert!(started.iter().copied().eq(0..started.len()), "shares {started:?}");
+            for len in [1usize, 7, 256] {
+                let mut filled = vec![0u32; len];
+                for &shard in &started {
+                    for index in shard_indices(len, shard, started.len()) {
+                        filled[index as usize] += 1;
+                        assert_eq!(decoder_for(&started, index), Some(&shard), "context {index}");
+                    }
+                }
+                let lost = filled.iter().filter(|&&n| n != 1).count();
+                assert_eq!(lost, 0, "{len} contexts, attempts {failing:?} of {wanted} failed");
+            }
+        }
+        let none = start(3, &[0, 1, 2]);
+        assert!(none.is_empty());
+        assert_eq!(decoder_for(&none, 7), None, "nothing to wake, nothing divided by zero");
+    }
+
+    /// `packets` packets of frames of noise (xorshift from `seed`) behind
+    /// valid lengths, as in the XMA decoder's own tests: most frames do not
+    /// decode and give silence, some give loud samples, the same each time.
+    fn noise_stream(mut seed: u64, packets: usize) -> Vec<u8> {
+        const HEADER_BITS: usize = 32;
+        const PACKET_BITS: usize = xma::PACKET_BYTES * 8;
+        const PAYLOAD: usize = PACKET_BITS - HEADER_BITS;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut data: Vec<u8> = (0..packets * xma::PACKET_BYTES).map(|_| next() as u8).collect();
+        let mut put = |at: usize, value: u32, width: usize| {
+            for i in 0..width {
+                let (p, bit) = (at + i, (value >> (width - 1 - i)) & 1);
+                data[p / 8] = (data[p / 8] & !(0x80 >> (p % 8))) | ((bit as u8) << (7 - p % 8));
+            }
+        };
+        // Where payload bit `q` of the stream is.
+        let at = |q: usize| q / PAYLOAD * PACKET_BITS + HEADER_BITS + q % PAYLOAD;
+        let mut headers = vec![(0u32, 0u32); packets];
+        let mut q = 0;
+        loop {
+            let len = 300 + (next() % 4000) as usize;
+            if q + len > packets * PAYLOAD {
+                break;
+            }
+            let header = &mut headers[q / PAYLOAD];
+            if header.0 == 0 {
+                header.1 = (q % PAYLOAD) as u32;
+            }
+            header.0 += 1;
+            for i in 0..15 {
+                put(at(q + i), (len >> (14 - i)) as u32 & 1, 1);
+            }
+            q += len;
+        }
+        for padding in q..packets * PAYLOAD {
+            put(at(padding), 1, 1);
+        }
+        for (p, &(count, first)) in headers.iter().enumerate() {
+            put(p * PACKET_BITS, count << 26 | first << 11, 32);
+        }
+        data
+    }
+
+    /// What decoding left of a context: every byte the mixer took from its
+    /// ring, in order; the voice's produced, frames, bad frames and peak;
+    /// the context's error status.
+    #[derive(PartialEq)]
+    struct Decoded {
+        bytes: Vec<u8>,
+        counts: (usize, u32, u32, i16),
+        status: u32,
+    }
+
+    /// Decodes six contexts of noise, mono and stereo in turn, with
+    /// `threads` passes of `pump_shard` at once, or the one-thread `pump`
+    /// for 1. After each round the mixer takes every block written.
+    fn decode_contexts(threads: usize) -> Vec<Decoded> {
+        const CONTEXTS: usize = 6;
+        let mut words = [0u32; 16 * CONTEXTS];
+        let state = Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: (0..CONTEXTS).map(|_| Slot::default()).collect(),
+        };
+        let mut buffers = Vec::new();
+        for index in 0..CONTEXTS {
+            // Seeds of streams of which some frames decode, in every context.
+            let stream = noise_stream(0x2545_f491_4f6c_dd1d_u64.wrapping_mul(index as u64 + 37), 2);
+            let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(ApuAlloc(&mut input, &mut input_apu, stream.len() as u32, 0x800, 1), S_OK);
+            // SAFETY: the input allocation holds both packets.
+            unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+            let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(
+                ApuAlloc(&mut output, &mut output_apu, 4 * BLOCK_BYTES as u32, 256, 2),
+                S_OK
+            );
+            buffers.push((input, output));
+            let context = state.context(index as u32).unwrap();
+            // Two packets, input 0 valid, a ring of four blocks, writable,
+            // 48 kHz, from the first frame the packet header gives.
+            context.set(0, 2 | 1 << 20 | 4 << 22);
+            context.set(1, 1 << 31 | 3 << 27 | (index as u32 % 2) << 29);
+            context.set(5, input_apu);
+            context.set(7, output_apu);
+            let mut voice = queued_voice(0);
+            voice.ended = false;
+            *lock(&state.slots[index].voice) = Some(voice);
+        }
+        let mut bytes = vec![Vec::new(); CONTEXTS];
+        let mut finished = false;
+        for _ in 0..400 {
+            if threads == 1 {
+                state.pump(&mut Vec::new());
+            } else {
+                let start = std::sync::Barrier::new(threads);
+                std::thread::scope(|scope| {
+                    for shard in 0..threads {
+                        let (state, start) = (&state, &start);
+                        scope.spawn(move || {
+                            start.wait();
+                            state.pump_shard(&mut Vec::new(), shard, threads);
+                        });
+                    }
+                });
+            }
+            // The mixer: take every block written, which makes room.
+            let mut took = false;
+            for (index, &(_, output)) in buffers.iter().enumerate() {
+                let words = {
+                    let ring = lock(&state.slots[index].ring);
+                    state.context(index as u32).unwrap().snapshot(&ring)
+                };
+                let (size, read) = (words.field(0, 22, 5), words.field(9, 0, 5));
+                let blocks = match words.field(1, 31, 1) {
+                    0 => size,
+                    _ => (words.field(0, 27, 5) + size - read) % size,
+                };
+                for block in (0..blocks).map(|n| (read + n) % size) {
+                    // SAFETY: a block of the ring; no pass is running.
+                    let block = unsafe {
+                        let at = output.cast::<u8>().add(block as usize * BLOCK_BYTES);
+                        std::slice::from_raw_parts(at, BLOCK_BYTES)
+                    };
+                    bytes[index].extend_from_slice(block);
+                }
+                if blocks > 0 {
+                    state.advance_read(index as u32, blocks);
+                    took = true;
+                }
+            }
+            if !took {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "{threads} threads: the inputs did not run out");
+        let decoded = bytes
+            .into_iter()
+            .enumerate()
+            .map(|(index, bytes)| {
+                let voice = lock(&state.slots[index].voice);
+                let t = &voice.as_ref().unwrap().trace;
+                let ring = lock(&state.slots[index].ring);
+                let status = state.context(index as u32).unwrap().snapshot(&ring).field(2, 26, 5);
+                Decoded { bytes, counts: (t.produced, t.frames, t.bad_frames, t.peak), status }
+            })
+            .collect();
+        for (input, output) in buffers {
+            ApuFree(input);
+            ApuFree(output);
+        }
+        decoded
+    }
+
+    /// Decoder threads fill the rings as the one thread does: the same
+    /// bytes, block for block, and the same counts, whatever the number of
+    /// threads, also more threads than contexts.
+    #[test]
+    fn decoder_threads_fill_the_rings_as_one_thread_does() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let one = decode_contexts(1);
+        assert!(one.iter().all(|c| c.status == INPUT_INVALID), "every input ran out");
+        // The comparison is of sound, not of silence, in every context.
+        assert!(one.iter().all(|c| c.bytes.iter().any(|&b| b != 0)), "a context is silent");
+        for threads in [2, 3, 4, 8] {
+            for (index, (many, one)) in decode_contexts(threads).iter().zip(&one).enumerate() {
+                assert!(many.bytes == one.bytes, "context {index}, {threads} threads: other bytes");
+                assert_eq!(many.counts, one.counts, "context {index}, {threads} threads");
+                assert_eq!(many.status, one.status, "context {index}, {threads} threads");
+            }
+        }
+    }
+
     #[test]
     fn each_unprocessed_audio_flowgraph_is_reported_once() {
         let mut seen = BTreeSet::new();
@@ -2587,21 +2938,6 @@ mod tests {
             assert_eq!(i16::from_le_bytes(*chunk), (i as i16 - 64) * 10);
         }
         ApuFree(output);
-    }
-
-    /// A decoder thread that does not start leaves no decoder to wake. It
-    /// used to be replaced by the calling thread, which never decodes, so
-    /// every XMA voice stayed silent and nothing said why.
-    #[test]
-    fn a_decoder_thread_that_does_not_start_is_not_the_caller() {
-        let failed: std::io::Result<std::thread::JoinHandle<()>> =
-            Err(std::io::Error::other("injected spawn failure"));
-        assert!(decoder_thread(failed).is_none());
-        let handle = std::thread::Builder::new().spawn(|| {}).unwrap();
-        let id = handle.thread().id();
-        let started = decoder_thread(Ok(handle)).expect("a started thread is the decoder");
-        assert_eq!(started.id(), id);
-        assert_ne!(started.id(), std::thread::current().id());
     }
 }
 
