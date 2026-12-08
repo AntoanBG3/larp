@@ -94,6 +94,12 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// ([`BYTES_IN_HEAP`]), except where the shader takes the dword as a slot
 /// alone ([`super::HostShader::slot_views`]): the host then makes no view
 /// of them.
+///
+/// For any slot word (bit 31 clear), bits 0..=28 ([`TABLE_SLOT_MASK`]) hold
+/// the host view-heap slot and bits 29..=30 hold bits 2..=3 of the slot's
+/// raw-view alignment shift (0, 4, 8 or 12 bytes, matching [`SLOT_SHIFTS`]).
+/// Translated shaders unpack the shift directly from the table word instead
+/// of loading `t<SLOT_SHIFTS>`.
 pub const SLOT_TABLES: u8 = 252;
 
 /// `t<SLOT_DIRECT_BASE + k>` in [`ROOT_CBV_SPACE`]: a root SRV the host
@@ -109,6 +115,10 @@ pub const MAX_DIRECT_SLOTS: u8 = 16;
 pub const fn is_direct_constant_slot(slot: u8) -> bool {
     slot >= SLOT_DIRECT_BASE && slot < SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS
 }
+/// Mask for the host view-heap slot in a [`SLOT_TABLES`] word (bits 0..=28;
+/// bits 29..=30 carry the raw-view alignment shift and bit 31 is
+/// [`BYTES_IN_HEAP`] / [`CONSTANTS_IN_HEAP`]).
+pub const TABLE_SLOT_MASK: u32 = 0x1fff_ffff;
 
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
