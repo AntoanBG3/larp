@@ -2744,6 +2744,9 @@ pub(crate) fn host() -> Option<&'static Host> {
         // for DRED/Aftermath context and must not re-enter the lock that
         // is filling this value.
         crate::removal::watch(host);
+        // The thread of memory made ahead starts once the host is published, so
+        // its first jobs find it (and the card's budget) there.
+        crate::ahead::start_once();
     }
     host.as_ref()
 }
@@ -15355,6 +15358,36 @@ impl Host {
         }
     }
 
+    /// [`Host::upload_buffer`] in the upload heaps there are only
+    /// (`crate::heaps::buffer_existing`): no heap is made for it and nothing
+    /// is committed; a mapping the host refuses is `Failed`. For memory made
+    /// ahead (`crate::texevents`).
+    #[track_caller]
+    pub(crate) fn upload_buffer_existing(&self, pool: Pool, size: u64) -> crate::heaps::Existing<(ID3D12Resource, *mut u8)> {
+        use crate::heaps::Existing;
+        let buffer = match crate::heaps::buffer_existing(
+            &self.device,
+            crate::heaps::Kind::Upload,
+            pool,
+            size,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            D3D12_RESOURCE_FLAG_NONE,
+        ) {
+            Existing::Placed(buffer) => buffer,
+            Existing::NoRoom => return Existing::NoRoom,
+            Existing::Failed => return Existing::Failed,
+        };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live upload buffer, mapped whole.
+        if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_err() {
+            return Existing::Failed;
+        }
+        MADE[0].fetch_add(1, Ordering::Relaxed);
+        MADE[1].fetch_add(size, Ordering::Relaxed);
+        note_buffer("upload", &buffer, size);
+        Existing::Placed((buffer, data.cast()))
+    }
+
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
@@ -15896,6 +15929,9 @@ impl Meter {
                 at(&steps, 1.0),
             );
         }
+        // With it, what memory was made ahead, inline and committed (atomics
+        // only; the figures were sampled off this thread).
+        crate::ahead::line();
         times.clear();
         self.intervals = times;
     }
@@ -19313,7 +19349,11 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
-                tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap");
+                // Said once: buffer objects' copies (`LARP_COPIES_PLACED`) reach this per copy.
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap (said once)")
+                });
                 None
             }
         }
