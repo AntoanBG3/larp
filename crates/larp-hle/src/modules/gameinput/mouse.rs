@@ -593,6 +593,7 @@ impl MouseButtonPulses {
         self.separate.store(0, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     fn snapshot(&self) -> ([u32; 5], u32, u32, u32) {
         (
             std::array::from_fn(|i| self.pending[i].load(Ordering::Relaxed)),
@@ -602,6 +603,7 @@ impl MouseButtonPulses {
         )
     }
 
+    #[cfg(test)]
     fn restore(&self, state: ([u32; 5], u32, u32, u32)) {
         for (count, value) in self.pending.iter().zip(state.0) {
             count.store(value, Ordering::Relaxed);
@@ -687,6 +689,7 @@ impl WheelPulses {
         self.release.store(false, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     fn snapshot(&self) -> (i32, i32, bool) {
         (
             self.remainder.load(Ordering::Relaxed),
@@ -695,6 +698,7 @@ impl WheelPulses {
         )
     }
 
+    #[cfg(test)]
     fn restore(&self, state: (i32, i32, bool)) {
         self.remainder.store(state.0, Ordering::Relaxed);
         self.pending.store(state.1, Ordering::Relaxed);
