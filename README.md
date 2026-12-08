@@ -33,9 +33,10 @@ Each item is an upstream pull request, open or parked there, applied as one comm
 - Frame rates above 60, or uncapped: `LARP_FRAME_RATE=uncap` ([#3480](https://github.com/larpcity/larp/pull/3480))
 
 **Smoothness**
-- No more 128 MB memory churn while streaming ([#3571](https://github.com/larpcity/larp/pull/3571))
+- Fewer big hitches while streaming: upload memory made ahead and small copies placed ([#3662](https://github.com/larpcity/larp/pull/3662); `LARP_UPLOAD_AHEAD`, `LARP_UPLOAD_SINGLEFLIGHT`, `LARP_COPIES_PLACED` set to `0` turn each off)
+- No stalls opening the map or phone ([#2411](https://github.com/larpcity/larp/pull/2411))
 - Faster first-launch shader translation ([#3426](https://github.com/larpcity/larp/pull/3426))
-- Crash-safe pipeline cache storage ([#2884](https://github.com/larpcity/larp/pull/2884))
+- Crash-safe pipeline cache storage ([#2884](https://github.com/larpcity/larp/pull/2884)); `LARP_BLOB_WRITER=1` saves every compiled pipeline before exit, so they are not built again next start ([#3671](https://github.com/larpcity/larp/pull/3671))
 - Three swap-chain buffers when Reflex is off ([#1962](https://github.com/larpcity/larp/pull/1962))
 - Lighter CPU paths for fences, descriptors, shadow copies, memory tracking and ray tracing ([#1803](https://github.com/larpcity/larp/pull/1803), [#1799](https://github.com/larpcity/larp/pull/1799), [#1787](https://github.com/larpcity/larp/pull/1787), [#1798](https://github.com/larpcity/larp/pull/1798), [#1780](https://github.com/larpcity/larp/pull/1780), [#1766](https://github.com/larpcity/larp/pull/1766), [#1796](https://github.com/larpcity/larp/pull/1796))
 - Audio decoding over several threads when one falls behind: `LARP_XMA_THREADS=2` or more ([#1307](https://github.com/larpcity/larp/pull/1307))
@@ -44,11 +45,14 @@ Each item is an upstream pull request, open or parked there, applied as one comm
 - Fast camera turns no longer smear or double under DLSS, FSR and frame generation ([#3362](https://github.com/larpcity/larp/pull/3362))
 - Lit interiors on cards without DXR 1.1, such as the GTX 1660 ([#3083](https://github.com/larpcity/larp/pull/3083))
 - No more stair-step edges on see-through shadows on NVIDIA ([#2549](https://github.com/larpcity/larp/pull/2549))
+- Textures stay sharp when you drive back into an area ([#3438](https://github.com/larpcity/larp/pull/3438))
+- DLSS frame generation: the HUD no longer smears under Streamline ([#3369](https://github.com/larpcity/larp/pull/3369)), and NGX gets the right camera jitter ([#3366](https://github.com/larpcity/larp/pull/3366))
 - DittoSR frame generation up to 5x ([#2340](https://github.com/larpcity/larp/pull/2340)); Intel XeSS frame generation, experimental ([#3472](https://github.com/larpcity/larp/pull/3472))
 
 **Game and input**
 - Photo mode saves its photos, to `Pictures\larp photos` ([#1010](https://github.com/larpcity/larp/pull/1010))
 - Button prompts follow the last device you touched ([#2038](https://github.com/larpcity/larp/pull/2038))
+- Quick key taps and scroll-wheel notches are no longer lost ([#3596](https://github.com/larpcity/larp/pull/3596))
 - DualSense HD haptics over Bluetooth ([#3351](https://github.com/larpcity/larp/pull/3351))
 - Smoother first-person view using the game's own transitions ([#2767](https://github.com/larpcity/larp/pull/2767))
 - Achievement progress kept offline in `achievements.txt` ([#3313](https://github.com/larpcity/larp/pull/3313))
@@ -57,11 +61,12 @@ Each item is an upstream pull request, open or parked there, applied as one comm
 
 **Stability and cache**
 - A crash on game objects with an empty child slot is skipped over ([#1475](https://github.com/larpcity/larp/pull/1475))
+- With intro movies skipped, a looping movie no longer spins a thread that holds a game lock ([#3684](https://github.com/larpcity/larp/pull/3684))
 - A GPU device removal ends the run at once with a full log instead of hanging ([#1956](https://github.com/larpcity/larp/pull/1956))
 - Shader caches from older builds are pruned on upgrade; `larp.exe clean-cache` clears them by hand ([#578](https://github.com/larpcity/larp/pull/578))
 - Share shader recordings and precompile them ahead of play: `larp.exe shaders export`, `import`, `precompile` ([#530](https://github.com/larpcity/larp/pull/530))
 
-**Opt-in experiments:** exact wave64 shaders on NVIDIA (`LARP_WAVE_FOLDED=1`, [#3329](https://github.com/larpcity/larp/pull/3329)), native half-precision math ([#3600](https://github.com/larpcity/larp/pull/3600), [#1512](https://github.com/larpcity/larp/pull/1512)), faster ray-tracing structure builds (`LARP_RT_FAST_BUILD_TLAS=1`, [#2814](https://github.com/larpcity/larp/pull/2814)).
+**Opt-in experiments:** exact wave64 shaders on NVIDIA (`LARP_WAVE_FOLDED=1`, [#3329](https://github.com/larpcity/larp/pull/3329)), native half-precision math ([#3600](https://github.com/larpcity/larp/pull/3600), [#1512](https://github.com/larpcity/larp/pull/1512)), faster ray-tracing structure builds (`LARP_RT_FAST_BUILD_TLAS=1`, [#2814](https://github.com/larpcity/larp/pull/2814)), two more wave64 forms for NVIDIA that restore missing fog and cloud tiles (`LARP_SHADER_NV_WAVE64=1`, [#3672](https://github.com/larpcity/larp/pull/3672); `LARP_SHADER_BARRIER_LOOPS=1`, [#3673](https://github.com/larpcity/larp/pull/3673)).
 
 After updating, expect one slower launch while shaders translate again.
 
