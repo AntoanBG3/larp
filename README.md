@@ -43,6 +43,7 @@ Each item is an upstream pull request, open or parked there, applied as one comm
 
 **Picture**
 - Fast camera turns no longer smear or double under DLSS, FSR and frame generation ([#3362](https://github.com/larpcity/larp/pull/3362))
+- Screen-space reflections no longer show as 4x4 blocks on water, boats and glass; the water tile shader gets proper barriers ([#3785](https://github.com/larpcity/larp/pull/3785))
 - Lit interiors on cards without DXR 1.1, such as the GTX 1660 ([#3083](https://github.com/larpcity/larp/pull/3083))
 - No more stair-step edges on see-through shadows on NVIDIA ([#2549](https://github.com/larpcity/larp/pull/2549))
 - Textures stay sharp when you drive back into an area ([#3438](https://github.com/larpcity/larp/pull/3438))
@@ -57,6 +58,8 @@ Each item is an upstream pull request, open or parked there, applied as one comm
 - Smoother first-person view using the game's own transitions ([#2767](https://github.com/larpcity/larp/pull/2767))
 - Achievement progress kept offline in `achievements.txt` ([#3313](https://github.com/larpcity/larp/pull/3313))
 - The pause menu's Exit Game quits to the desktop ([#613](https://github.com/larpcity/larp/pull/613))
+- A GUI launcher, `LarpLauncher.exe` ([#3773](https://github.com/larpcity/larp/pull/3773))
+- Dynamic weather no longer sticks on one preset (`LARP_WEATHER_FIX=0` turns the fix off) ([#3715](https://github.com/larpcity/larp/pull/3715))
 - Discord Rich Presence, off unless `LARP_DISCORD_APP_ID` is set ([#1822](https://github.com/larpcity/larp/pull/1822))
 
 **Stability and cache**

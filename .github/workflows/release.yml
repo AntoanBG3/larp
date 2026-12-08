@@ -1,7 +1,7 @@
 name: Release
 
-# Builds and publishes a Larkspur release: larp.exe and the compiled
-# replacement shaders, as a zip to extract over a LarpCity FULL package's
+# Builds and publishes a Larkspur release: larp.exe, the compiled
+# replacement shaders and LarpLauncher.exe, as a zip to extract over a LarpCity FULL package's
 # Larp\ folder, with the tag's section of CHANGELOG.md as the notes.
 # Runs when a `larkspur-v*` tag is pushed, or from the Actions tab (Run
 # workflow, with the version), which makes the tag on the commit it runs for.
@@ -57,7 +57,7 @@ jobs:
       - name: Build larp.exe
         env:
           LARP_BUILD: ${{ steps.version.outputs.version }}
-        run: cargo build --release -p larp
+        run: cargo build --release -p larp -p larp-launcher
 
       - name: Package
         shell: pwsh
@@ -66,7 +66,8 @@ jobs:
           New-Item -ItemType Directory -Force pkg/bin | Out-Null
           Copy-Item target/release/larp.exe pkg/bin/
           Copy-Item -Recurse target/shader-replace pkg/bin/shader-replace
-          Compress-Archive -Path pkg/bin -DestinationPath "$tag-windows-UPDATE.zip"
+          Copy-Item target/release/LarpLauncher.exe pkg/
+          Compress-Archive -Path pkg/bin, pkg/LarpLauncher.exe -DestinationPath "$tag-windows-UPDATE.zip"
           (Get-FileHash "$tag-windows-UPDATE.zip" -Algorithm SHA256).Hash.ToLower() + "  $tag-windows-UPDATE.zip" |
             Out-File -Encoding ascii "$tag-windows-UPDATE.zip.sha256"
 
