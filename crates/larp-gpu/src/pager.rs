@@ -91,6 +91,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE,
+};
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -188,6 +191,31 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (process_budget.min(physical) / 3) & !0xFFFF
 }
 
+/// The memory the card can use, for [`auto_category_target`]: on a
+/// unified-memory adapter (an integrated GPU) the WDDM local-segment budget
+/// is backed by system RAM and `DedicatedVideoMemory` is only its small
+/// preallocated reservation (often 128 MiB), so the process budget stands
+/// for it there.
+fn adapter_physical(dedicated: u64, process_budget: u64, uma: bool) -> u64 {
+    if uma { process_budget } else { dedicated }
+}
+
+/// Whether D3D12 reports the host adapter as unified-memory architecture.
+fn adapter_is_uma(host: &crate::host::Host) -> bool {
+    let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: CheckFeatureSupport fills the correctly sized architecture
+    // structure for node zero on this live device.
+    unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE,
+            (&mut architecture as *mut D3D12_FEATURE_DATA_ARCHITECTURE).cast(),
+            std::mem::size_of::<D3D12_FEATURE_DATA_ARCHITECTURE>() as u32,
+        )
+    }
+    .is_ok()
+        && architecture.UMA.0 != 0
+}
+
 /// The target the launch asked for (`larp run --stream-budget`) lowers
 /// the category budgets in its ratio to the console pool. Where the
 /// launch asked for none and the adapter's dedicated
@@ -216,9 +244,17 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// multiple of 64 KiB. A target at or above the native pool changes nothing.
 fn lower_categories() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let host = crate::host::host();
+    let uma = host.is_some_and(adapter_is_uma);
+    let source = if asked != 0 {
+        "--stream-budget"
+    } else if uma {
+        "auto for this UMA adapter's WDDM local-memory budget"
+    } else {
+        "auto for this card's memory"
+    };
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let physical = adapter_physical(host.map_or(0, |h| h.adapter_memory()), process, uma);
     let asked = auto_category_target(asked, process, physical);
     if asked == 0 {
         return;
@@ -1570,6 +1606,37 @@ mod tests {
         assert_eq!(auto_category_target(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_category_target(0, 0, 0), 0);
         assert_eq!(auto_category_target(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn uma_adapters_take_the_wddm_local_budget_as_their_memory() {
+        const MIB: u64 = 1 << 20;
+        let process = 6 << 30;
+        let dedicated = 128 * MIB;
+        let target = |process: u64, dedicated: u64, uma: bool| {
+            auto_category_target(0, process, adapter_physical(dedicated, process, uma))
+        };
+
+        // Without UMA handling, a 128 MiB preallocated reservation throttles
+        // a 6 GiB WDDM budget to about 42 MiB.
+        let before = target(process, dedicated, false);
+        assert_eq!(before, (dedicated / 3) & !0xFFFF);
+
+        // UMA's local segment is system-backed: its live WDDM budget is the
+        // adapter's memory.
+        let after = target(process, dedicated, true);
+        assert_eq!(after, 2 << 30);
+        assert!(after > before);
+
+        // No WDDM budget reported on UMA: the tiny reservation is not taken
+        // for the adapter's capacity.
+        assert_eq!(target(0, dedicated, true), 0);
+
+        // Large UMA budgets keep the 10 GiB classification gate.
+        assert_eq!(target(12 << 30, dedicated, true), 0);
+
+        // An explicit launch budget stands either way.
+        assert_eq!(auto_category_target(1 << 30, process, adapter_physical(dedicated, process, true)), 1 << 30);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
