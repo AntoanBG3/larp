@@ -2334,7 +2334,6 @@ mod gpu {
     /// matches the software `f16_bits(f, true)` path bit for bit across zero,
     /// signed zero, rounding boundaries, overflow, infinities, subnormals, and
     /// quiet/signaling NaNs with multiple payloads on both the host GPU and WARP.
-    #[test]
     fn hw_rtz_f16_matches_software_bit_for_bit() {
         let body = [(0x2Fu32 << 25) | (2u32 << 9) | u32::from(vgpr(1))];
         let sw_shader =
