@@ -2698,6 +2698,9 @@ mod tests {
             let mut voice = queued_voice(0);
             voice.ended = false;
             *lock(&state.slots[index].voice) = Some(voice);
+            // Enabled, as the title's enable command leaves a slot: a pass
+            // skips the inactive ones.
+            state.slots[index].state.store(SLOT_ACTIVE, Ordering::Release);
         }
         let mut bytes = vec![Vec::new(); CONTEXTS];
         let mut finished = false;
