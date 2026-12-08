@@ -42,6 +42,7 @@ pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
 pub mod scriptevents;
+pub mod memcheck;
 pub mod settings;
 pub mod spatial_fallback;
 pub mod vehicle;
