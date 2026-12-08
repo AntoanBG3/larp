@@ -982,6 +982,9 @@ pub(crate) mod host;
 mod make;
 mod manifest;
 pub(crate) mod samplers;
+mod precompile;
+
+pub use precompile::{PrecompileOptions, PrecompileReport, precompile};
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
