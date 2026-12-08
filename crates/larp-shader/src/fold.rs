@@ -410,7 +410,7 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
         unreachable!("a VALU encoding")
     };
     let mut side = Side::default();
-    let mut w = inst.words.to_vec();
+    let mut w = inst.words.clone();
     let carry_in = name.ends_with("_co_ci_u32") || name == "v_cndmask_b32";
     let dwords = |i: usize| match v.src.get(i) {
         Some(&Operand::Scalar { dwords, .. } | &Operand::Vector { dwords, .. }) => dwords,
@@ -647,7 +647,7 @@ fn writes_memory(inst: &Instruction, name: &str) -> bool {
 /// The copy of vector memory instruction `inst` for `half`: its VGPRs moved to
 /// the twins for the upper half.
 fn memory_copy(inst: &Instruction, name: &str, half: Half, x: &Spare) -> Result<Side, Why> {
-    let mut w = inst.words.to_vec();
+    let mut w = inst.words.clone();
     let byte = |w: &mut Vec<u32>, i: usize, shift: u32| -> Result<(), Why> {
         let v = w[i] >> shift & 0xFF;
         let v = twin(v, half, x)?;
@@ -1176,7 +1176,7 @@ impl Fold<'_> {
                 n if n.starts_with("s_cbranch") => return Err("a debug branch"),
                 "s_endpgm" | "s_endpgm_saved" | "s_code_end" | "s_barrier" | "s_icache_inv" | "s_sendmsg"
                 | "s_sendmsghalt" | "s_wakeup" | "s_round_mode" | "s_denorm_mode" | "s_ttracedata" => {
-                    let w = inst.words.to_vec();
+                    let w = inst.words.clone();
                     self.out.raw(&w);
                 }
                 _ => return Err("a program-control instruction"),
@@ -1193,7 +1193,7 @@ impl Fold<'_> {
             {
                 return Err("EXEC as a scalar memory operand");
             }
-            let w = inst.words.to_vec();
+            let w = inst.words.clone();
             self.out.raw(&w);
             return Ok(());
         }
@@ -1325,7 +1325,7 @@ impl Fold<'_> {
             return Ok(());
         }
         // Anything else: the console's operation, EXEC renamed.
-        let mut w = inst.words.to_vec();
+        let mut w = inst.words.clone();
         let rename = |w: u32, shift: u32, bits: u32| -> Result<u32, Why> {
             let mask = (1 << bits) - 1;
             let c = w >> shift & mask;
