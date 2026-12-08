@@ -180,6 +180,7 @@ fn lowered(f: &NativeProgram, p: &crate::ir::Program, st: &structure::Structured
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        direct_constants: l.direct_constants,
         half_views: l.half_views,
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,
