@@ -22,6 +22,7 @@ mod shader;
 mod shaders_cmd;
 mod subrender;
 mod translate;
+mod weather_chapters;
 mod ziplogs;
 
 use std::path::PathBuf;
