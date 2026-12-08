@@ -72,10 +72,12 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
+        // for them then) plus its reported max wave size for wave-bound folds:
+        // known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         // And whether RTZ f32-to-f16 conversions use hardware `legacyF32ToF16`.
         hash.update(&[u8::from(larp_shader::emit::host_uses_hw_f16_rtz())]);
+        hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
