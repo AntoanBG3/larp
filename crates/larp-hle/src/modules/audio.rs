@@ -75,8 +75,10 @@ struct HeapBlock {
 
 // SAFETY: `HeapBlock` owns a unique host allocation from `alloc_zeroed`,
 // shared between title threads and the XMA decoder like console APU memory.
-// `Drop` runs only after the last `Arc<HeapBlock>` (table entry and all
-// pinned `HeapView`s) is dropped.
+// `Drop` runs once no `Arc<HeapBlock>` (table entry or pinned `HeapView`) is
+// left: then, or later on a title thread when the last one was a view's pin
+// and the block waited on `RETIRED`. `Send` is also what lets `RETIRED` be a
+// `static`.
 unsafe impl Send for HeapBlock {}
 unsafe impl Sync for HeapBlock {}
 
@@ -117,20 +119,31 @@ impl Drop for BlockPin {
 }
 
 /// Blocks whose last pin was a [`HeapView`]'s, freed on a title thread by
-/// [`free_retired`].
+/// [`free_retired`]. A block waits here, its locked pages still counted in
+/// `AUDIO_LOCKED`, until the title's next `ApuAlloc` or `ApuFree`. There is at
+/// most one entry per `ApuFree` that raced a view.
 static RETIRED: Mutex<Vec<HeapBlock>> = Mutex::new(Vec::new());
 
 /// Frees the blocks whose last pin a view dropped. Called by `heap_alloc` and
 /// `heap_free` (title threads), outside `HEAP`; the blocks are dropped
 /// after `RETIRED`'s lock is let go, so a pin dropping meanwhile never waits
-/// on an unlock or a `dealloc`.
+/// on an unlock or a `dealloc`. The list keeps room for a few blocks, so a
+/// pin's push (often on the decoder) allocates only when more than four
+/// retire between two calls.
 fn free_retired() {
-    let retired = std::mem::take(&mut *lock(&RETIRED));
+    let retired = {
+        let mut list = lock(&RETIRED);
+        if list.is_empty() {
+            list.reserve(4);
+            return;
+        }
+        std::mem::replace(&mut *list, Vec::with_capacity(4))
+    };
     drop(retired);
 }
 
 /// A bounds-checked slice inside a live APU heap block, pinning the host
-/// allocation alive via `Arc<HeapBlock>` so a concurrent `ApuFree` cannot
+/// allocation alive through a [`BlockPin`] so a concurrent `ApuFree` cannot
 /// deallocate memory out from under an in-flight XMA decode or notification.
 struct HeapView {
     _block: BlockPin,
@@ -2884,22 +2897,30 @@ mod tests {
         free_retired();
         let retired_at =
             |ptr: *mut c_void| lock(&RETIRED).iter().any(|b| b.ptr == ptr.cast::<u8>());
-
         // A view outlives `ApuFree`; its drop on another thread (as the
         // decoder's would) is the last pin: the block is retired, not freed there.
-        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 256, 64, 1), S_OK);
-        let view = heap_view(apu, 256).expect("live view");
-        ApuFree(ptr);
-        assert!(!retired_at(ptr), "the view still pins it");
-        let pin = view._block;
-        std::thread::spawn(move || drop(pin)).join().unwrap();
-        assert!(retired_at(ptr), "the view's thread must not free the block");
+        let retire_one = || {
+            let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(ApuAlloc(&mut ptr, &mut apu, 256, 64, 1), S_OK);
+            let view = heap_view(apu, 256).expect("live view");
+            ApuFree(ptr);
+            assert!(!retired_at(ptr), "the view still pins it");
+            let pin = view._block;
+            std::thread::spawn(move || drop(pin)).join().unwrap();
+            assert!(retired_at(ptr), "the view's thread must not free the block");
+        };
 
-        // The title's next allocation frees it.
+        // The title's next free frees it...
         let (mut other, mut other_apu) = (std::ptr::null_mut(), 0);
         assert_eq!(ApuAlloc(&mut other, &mut other_apu, 64, 64, 1), S_OK);
-        assert!(lock(&RETIRED).is_empty());
+        retire_one();
+        ApuFree(other);
+        assert!(lock(&RETIRED).is_empty(), "ApuFree frees retired blocks");
+
+        // ...and so does its next allocation.
+        retire_one();
+        assert_eq!(ApuAlloc(&mut other, &mut other_apu, 64, 64, 1), S_OK);
+        assert!(lock(&RETIRED).is_empty(), "ApuAlloc frees retired blocks");
 
         // A view that is not the last pin retires nothing: `ApuFree` frees.
         let view = heap_view(other_apu, 64).expect("live view");
