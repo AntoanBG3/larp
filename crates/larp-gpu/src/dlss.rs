@@ -109,6 +109,14 @@ const UPSCALER_SHIFT: u32 = 32;
 /// Why DLSS and FSR, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
 
+/// Why NGX would not make a DLSS feature in this run, where it would not
+/// (#5160): DLSS is not ready from then on ([`ready`]), so what is asked
+/// changes, and the title's next frame reset ([`render_frame_begins`])
+/// takes FSR in its place, or the title's own where DLSS itself was asked
+/// for. A feature not made leaves the title's upscaled picture unwritten:
+/// a black scene under the interface for as long as DLSS stays taken.
+static REFUSED: OnceLock<String> = OnceLock::new();
+
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
 /// later than the start is then for the next start.
@@ -136,7 +144,7 @@ const MAX_TILES: i32 = 256;
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
-        DLSS => NGX.get().is_some(),
+        DLSS => NGX.get().is_some() && REFUSED.get().is_none(),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
         _ => true,
@@ -161,10 +169,28 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
+    answering(ASKED_UPSCALER.load(Relaxed), ready)
+}
+
+/// [`asked_upscaler`] for what is asked and which upscalers are ready.
+fn answering(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
+    match asked {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
+    }
+}
+
+/// NGX would not make a DLSS feature: `why`, the first said ([`REFUSED`]).
+fn refuse(what: &str, result: u32) {
+    let result = result_text(result);
+    let why = format!("NGX would not make its feature ({what}: {result})");
+    if REFUSED.set(why.clone()).is_ok() {
+        tracing::error!(
+            why,
+            "DLSS: not ready for the rest of this run; the title's next frame reset takes FSR \
+             where DLSS was the default and FSR is there, else the title's own upscaler"
+        );
     }
 }
 
@@ -232,8 +258,10 @@ pub fn status() -> String {
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
     if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
+        let refused = (asked == DLSS).then(|| REFUSED.get()).flatten();
         let why = MISSING[asked as usize - 1]
             .get()
+            .or(refused)
             .map(String::as_str)
             .unwrap_or_else(|| larp_core::i18n::text("status.not_readied"));
         said.push(larp_core::i18n::format("status.upscaler_missing", &[&name(asked), &why]));
@@ -1484,6 +1512,7 @@ fn make_feature(
     let result = unsafe { (ngx.allocate)(&mut params) };
     if !succeeded(result) || params.is_null() {
         once_failed("allocating a parameter map", result);
+        refuse("allocating a parameter map", result);
         return None;
     }
     let map = Map { params, layout: ngx.layout };
@@ -1540,6 +1569,7 @@ fn make_feature(
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
         once_failed("creating the feature", result);
+        refuse("creating the feature", result);
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
@@ -1848,10 +1878,31 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{GRID, History, MAX_TILES, lit_scale, parse_negate_jitter, parse_preset, scaled_size};
+    use super::{
+        DEFAULT, DITTO, DLSS, FSR, GRID, History, MAX_TILES, OWN, answering, lit_scale,
+        parse_negate_jitter, parse_preset, scaled_size,
+    };
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    /// #5160: once NGX refuses DLSS's feature, DLSS is not ready, and
+    /// what is asked moves off it: to FSR for the default where FSR is
+    /// there, else to the title's own, which writes the picture DLSS no
+    /// longer would.
+    #[test]
+    fn a_refused_dlss_hands_the_picture_on() {
+        let loaded = |u| matches!(u, DLSS | FSR);
+        let dlss_refused = |u| u == FSR;
+        assert_eq!(answering(DEFAULT, loaded), DLSS);
+        assert_eq!(answering(DEFAULT, dlss_refused), FSR);
+        assert_eq!(answering(DEFAULT, |_| false), OWN);
+        assert_eq!(answering(DLSS, loaded), DLSS);
+        assert_eq!(answering(DLSS, dlss_refused), OWN);
+        assert_eq!(answering(FSR, dlss_refused), FSR);
+        assert_eq!(answering(DITTO, dlss_refused), OWN);
+        assert_eq!(answering(OWN, dlss_refused), OWN);
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {
