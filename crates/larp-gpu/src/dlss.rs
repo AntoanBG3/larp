@@ -144,11 +144,17 @@ const MAX_TILES: i32 = 256;
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
-        DLSS => NGX.get().is_some() && REFUSED.get().is_none(),
+        DLSS => dlss_ready(NGX.get().is_some(), REFUSED.get().is_some()),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
         _ => true,
     }
+}
+
+/// DLSS answers where NGX loaded and has not refused a feature
+/// ([`REFUSED`]).
+fn dlss_ready(loaded: bool, refused: bool) -> bool {
+    loaded && !refused
 }
 
 fn name(upscaler: u32) -> &'static str {
@@ -1879,8 +1885,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT, DITTO, DLSS, FSR, GRID, History, MAX_TILES, OWN, answering, lit_scale,
-        parse_negate_jitter, parse_preset, scaled_size,
+        DEFAULT, DITTO, DLSS, FSR, GRID, History, MAX_TILES, OWN, REFUSED, answering, dlss_ready,
+        lit_scale, parse_negate_jitter, parse_preset, refuse, scaled_size,
     };
 
     const NGX_SUCCESS: u32 = 1;
@@ -1892,16 +1898,37 @@ mod tests {
     /// longer would.
     #[test]
     fn a_refused_dlss_hands_the_picture_on() {
-        let loaded = |u| matches!(u, DLSS | FSR);
-        let dlss_refused = |u| u == FSR;
-        assert_eq!(answering(DEFAULT, loaded), DLSS);
-        assert_eq!(answering(DEFAULT, dlss_refused), FSR);
-        assert_eq!(answering(DEFAULT, |_| false), OWN);
-        assert_eq!(answering(DLSS, loaded), DLSS);
-        assert_eq!(answering(DLSS, dlss_refused), OWN);
-        assert_eq!(answering(FSR, dlss_refused), FSR);
-        assert_eq!(answering(DITTO, dlss_refused), OWN);
-        assert_eq!(answering(OWN, dlss_refused), OWN);
+        // NGX loaded and FSR there, DLSS refused or not.
+        let with = |refused: bool| {
+            move |u| match u {
+                DLSS => dlss_ready(true, refused),
+                FSR => true,
+                _ => false,
+            }
+        };
+        assert_eq!(answering(DEFAULT, with(false)), DLSS);
+        assert_eq!(answering(DEFAULT, with(true)), FSR);
+        assert_eq!(answering(DLSS, with(false)), DLSS);
+        assert_eq!(answering(DLSS, with(true)), OWN);
+        assert_eq!(answering(FSR, with(true)), FSR);
+        assert_eq!(answering(OWN, with(true)), OWN);
+        // Neither there: the title's own.
+        let none = |u| u == DLSS && dlss_ready(true, true);
+        assert_eq!(answering(DEFAULT, none), OWN);
+        assert_eq!(answering(DITTO, none), OWN);
+        assert!(!dlss_ready(false, false));
+    }
+
+    /// The first refusal is the reason kept, with NGX's name for its result
+    /// (the only test that touches [`REFUSED`]).
+    #[test]
+    fn the_first_refusal_is_the_reason() {
+        refuse("creating the feature", 0xBAD0_0002);
+        refuse("allocating a parameter map", 0xBAD0_000D);
+        let why = REFUSED.get().expect("a refusal is kept");
+        assert!(why.contains("creating the feature"), "{why}");
+        assert!(why.contains("0xbad00002 (PlatformError"), "{why}");
+        assert!(!why.contains("parameter map"), "{why}");
     }
 
     #[test]
