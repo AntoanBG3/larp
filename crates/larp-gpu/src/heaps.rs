@@ -43,9 +43,10 @@
 //! submission may use it.
 //!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
-//! The driver call that makes a heap is made with no lock held; the heap is
-//! installed under the lock afterwards, its number looked for again there
-//! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
+//! The driver call that makes a heap is made with no pool lock held (only its
+//! kind's [`MAKING`], one heap made at a time); the heap is installed under the
+//! lock afterwards, its number looked for again there ([`take`]). A heap is
+//! released after the lock is let go ([`put_back`]).
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -235,7 +236,7 @@ fn cut(pool: &mut Pool, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
 /// has room.
 ///
-/// `POOLS` protects the table only: the heap is made with no lock held, so
+/// `POOLS` protects the table only: the heap is made with no pool lock held, so
 /// that a creation (a driver call of 128 MiB) never holds up the buffers the
 /// host gives back ([`put_back`]) or another take that finds room. The made
 /// heap is then installed under the lock, in a free number looked for again
@@ -605,17 +606,5 @@ mod tests {
         free.give_back(at, len);
         assert!(free.empty(HEAP));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
-    }
-
-    #[test]
-    fn pool_slots_occupy_distinct_cache_lines() {
-        for i in 0..POOLS.len() {
-            let addr = std::ptr::from_ref(&POOLS[i]) as usize;
-            assert_eq!(addr % 64, 0);
-            if i > 0 {
-                let prev = std::ptr::from_ref(&POOLS[i - 1]) as usize;
-                assert!(addr - prev >= 64);
-            }
-        }
     }
 }

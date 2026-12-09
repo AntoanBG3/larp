@@ -65,9 +65,11 @@
 //! chunks, [`fill`]) is taken with no registry lock held and never under [`SPARSE`]; under it
 //! [`SPARSE`] is taken and let go again to check the claim, and pieces are made with
 //! [`SPARSE`] not held: `crate::heaps`' `MAKING` lock of the kind (one heap made at a time per
-//! kind), under that the kind's pool lock, and the list of what was made (`crate::made`, a new
-//! heap). `MAKING` is never taken under [`SPARSE`] or under a pool lock. The submission lock
-//! is held around [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
+//! kind), under that the kind's pool lock and, apart from it, the list of what was made
+//! (`crate::made`, a new heap). `taking` and `MAKING` may be held under `crate::pieces`' state
+//! (a piece's span taken) and take no `crate::rt` or `crate::pieces` lock. `MAKING` is never
+//! taken under [`SPARSE`] or under a pool lock. The submission lock is held around [`send`]
+//! and never taken under [`SPARSE`]; nothing is retired under it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -186,7 +188,8 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether [`send`] has immediate work (`to_map` or `dead` non-empty), and the
+/// Whether [`send`] may have immediate work (set when `to_map` or `dead` gains an entry,
+/// cleared by [`send`]; a `release` that empties `to_map` leaves it set), and the
 /// earliest microsecond timestamp at which an idle chunk becomes due for
 /// unmapping (`u64::MAX` when `idle` is empty). Both are updated under
 /// [`SPARSE`]'s lock and read without it so [`send`] skips locking during the
