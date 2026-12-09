@@ -357,7 +357,9 @@ impl Memory {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
                 };
-                // SAFETY: `self.directory.1` maps `MEMORY_PAGES * 2` u32s.
+                debug_assert_eq!(self.copy_numbers.len(), MEMORY_PAGES as usize);
+                // SAFETY: `self.directory.1` maps `MEMORY_PAGES * 2` u32s, two per
+                // entry of `self.copy_numbers`.
                 let pages = unsafe {
                     fill_directory_span(self.directory.1, &mut self.copy_numbers, first, len, copy_num)
                 };
@@ -446,8 +448,10 @@ impl Memory {
     fn take_back(&mut self, n: usize) -> Option<Numbered> {
         let mut c = self.copies.get_mut(n).and_then(Option::take)?;
         let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
-        // SAFETY: `self.directory.1` maps `MEMORY_PAGES * 2` u32s and every page in
-        // `c.pages` is in bounds of `self.copy_numbers`.
+        debug_assert_eq!(self.copy_numbers.len(), MEMORY_PAGES as usize);
+        // SAFETY: `self.directory.1` maps `MEMORY_PAGES * 2` u32s, two per entry
+        // of `self.copy_numbers`; `empty_directory_pages` indexes `copy_numbers`
+        // (bounds-checked) before it writes a page's words.
         unsafe {
             empty_directory_pages(self.directory.1, &mut self.copy_numbers, &mut c.pages, number);
         }
@@ -551,7 +555,8 @@ unsafe fn fill_directory_span(
         let p = (at / PAGE) as usize;
         if copy_numbers[p] == 0 {
             let offset = (at - first) as u32;
-            // SAFETY: `p < copy_numbers.len()` and caller guarantees `dir` has `len * 2` u32s.
+            // SAFETY: `copy_numbers[p]` above checked `p < copy_numbers.len()`, and the
+            // caller guarantees `dir` has `copy_numbers.len() * 2` u32s.
             unsafe { dir.add(p * 2 + 1).write_volatile(offset) };
             pages.push(p as u32);
         }
@@ -590,7 +595,8 @@ unsafe fn empty_directory_pages(
         let p = page as usize;
         if copy_numbers[p] == number {
             copy_numbers[p] = 0;
-            // SAFETY: caller guarantees `p < copy_numbers.len()` and `dir` length.
+            // SAFETY: `copy_numbers[p]` above checked `p < copy_numbers.len()`, and the
+            // caller guarantees `dir` has `copy_numbers.len() * 2` u32s.
             unsafe { dir.add(p * 2).write_volatile(0) };
             true
         } else {
