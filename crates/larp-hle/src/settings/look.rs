@@ -1397,20 +1397,25 @@ impl Canvas {
 
     /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
     fn finish(mut self) -> Vec<[u8; 4]> {
-        // BGRA to RGBA, an alpha GDI left at 0 made 255: a word at a time, with no branch, so
-        // the compiler does several at once (#5116: at 4K this was a fifth of the painting).
-        fn rgba(bgra: u32) -> [u8; 4] {
-            let rgba = (bgra & 0xFF00_FF00) | (bgra >> 16 & 0xFF) | (bgra & 0xFF) << 16;
-            (rgba | (u32::from(rgba >> 24 == 0) * 0xFF00_0000)).to_le_bytes()
-        }
-        let px = self.px();
-        // SAFETY: any 4 bytes are a `u32`; the DIB section's pixels start on a page.
-        let (head, words, tail) = unsafe { px.align_to::<u32>() };
-        if head.is_empty() && tail.is_empty() {
-            words.iter().map(|&w| rgba(u32::from_le(w))).collect()
-        } else {
-            px.chunks_exact(4).map(|p| rgba(u32::from_le_bytes([p[0], p[1], p[2], p[3]]))).collect()
-        }
+        to_rgba(self.px())
+    }
+}
+
+/// BGRA pixels to RGBA, an alpha GDI left at 0 made 255 ([`Canvas::finish`]): a word at a
+/// time, with no branch, so the compiler does several at once (#5116: at 4K this was a fifth
+/// of the painting). Pixels that do not start on a word (never a DIB section's, which start on
+/// a page) take the same conversion from their bytes.
+fn to_rgba(px: &[u8]) -> Vec<[u8; 4]> {
+    fn rgba(bgra: u32) -> [u8; 4] {
+        let rgba = (bgra & 0xFF00_FF00) | (bgra >> 16 & 0xFF) | (bgra & 0xFF) << 16;
+        (rgba | (u32::from(rgba >> 24 == 0) * 0xFF00_0000)).to_le_bytes()
+    }
+    // SAFETY: `align_to` is an unsafe fn; any 4 initialised bytes are a valid `u32`.
+    let (head, words, tail) = unsafe { px.align_to::<u32>() };
+    if head.is_empty() && tail.is_empty() {
+        words.iter().map(|&w| rgba(u32::from_le(w))).collect()
+    } else {
+        px.chunks_exact(4).map(|p| rgba(u32::from_le_bytes([p[0], p[1], p[2], p[3]]))).collect()
     }
 }
 
@@ -2129,6 +2134,12 @@ pub(super) mod tests {
         let mut c = Canvas::new(3, 1, false).unwrap();
         c.px().copy_from_slice(&[1, 2, 3, 0, 10, 20, 30, 204, 7, 8, 9, 255]);
         assert_eq!(c.finish(), [[3, 2, 1, 255], [30, 20, 10, 204], [9, 8, 7, 255]]);
+        // The same pixels one byte off a word: the byte path gives the same.
+        let mut bytes = vec![0u8; 13];
+        bytes[1..].copy_from_slice(&[1, 2, 3, 0, 10, 20, 30, 204, 7, 8, 9, 255]);
+        let off = &bytes[1..];
+        assert_ne!(off.as_ptr() as usize % 4, 0, "the slice is meant to be off a word");
+        assert_eq!(to_rgba(off), [[3, 2, 1, 255], [30, 20, 10, 204], [9, 8, 7, 255]]);
     }
 
     #[test]
