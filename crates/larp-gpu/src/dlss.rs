@@ -115,6 +115,7 @@ static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
 /// takes FSR in its place, or the title's own where DLSS itself was asked
 /// for. A feature not made leaves the title's upscaled picture unwritten:
 /// a black scene under the interface for as long as DLSS stays taken.
+/// Only a refusal that another size would meet again is kept ([`latches`]).
 static REFUSED: OnceLock<String> = OnceLock::new();
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
@@ -144,17 +145,17 @@ const MAX_TILES: i32 = 256;
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
-        DLSS => dlss_ready(NGX.get().is_some(), REFUSED.get().is_some()),
+        DLSS => dlss_ready(NGX.get().is_some()),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
         _ => true,
     }
 }
 
-/// DLSS answers where NGX loaded and has not refused a feature
+/// DLSS answers where NGX loaded (`loaded`) and has not refused a feature
 /// ([`REFUSED`]).
-fn dlss_ready(loaded: bool, refused: bool) -> bool {
-    loaded && !refused
+fn dlss_ready(loaded: bool) -> bool {
+    loaded && REFUSED.get().is_none()
 }
 
 fn name(upscaler: u32) -> &'static str {
@@ -187,11 +188,25 @@ fn answering(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
     }
 }
 
-/// NGX would not make a DLSS feature: `why`, the first said ([`REFUSED`]).
-fn refuse(what: &str, result: u32) {
+/// `NVSDK_NGX_Result_FAIL_OutOfGPUMemory`.
+const NGX_OUT_OF_GPU_MEMORY: u32 = 0xBAD0_000D;
+
+/// Whether NGX's refusal to create the feature, with `result`, keeps DLSS
+/// from answering for the rest of the run ([`REFUSED`]). Not for want of
+/// card memory: a later size or a later try may find it, and the feature
+/// is tried again as before, at the next size the title asks for
+/// (`Context::refused`). A parameter map NGX would not allocate is not
+/// kept either (it is not asked here).
+fn latches(result: u32) -> bool {
+    result != NGX_OUT_OF_GPU_MEMORY
+}
+
+/// NGX would not make a DLSS feature: `why`, the first said, kept in
+/// `refused` ([`REFUSED`] in a run).
+fn refuse(refused: &OnceLock<String>, what: &str, result: u32) {
     let result = result_text(result);
     let why = format!("NGX would not make its feature ({what}: {result})");
-    if REFUSED.set(why.clone()).is_ok() {
+    if refused.set(why.clone()).is_ok() {
         tracing::error!(
             why,
             "DLSS: not ready for the rest of this run; the title's next frame reset takes FSR \
@@ -1518,7 +1533,6 @@ fn make_feature(
     let result = unsafe { (ngx.allocate)(&mut params) };
     if !succeeded(result) || params.is_null() {
         once_failed("allocating a parameter map", result);
-        refuse("allocating a parameter map", result);
         return None;
     }
     let map = Map { params, layout: ngx.layout };
@@ -1575,7 +1589,9 @@ fn make_feature(
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
         once_failed("creating the feature", result);
-        refuse("creating the feature", result);
+        if latches(result) {
+            refuse(&REFUSED, "creating the feature", result);
+        }
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
@@ -1885,8 +1901,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT, DITTO, DLSS, FSR, GRID, History, MAX_TILES, OWN, REFUSED, answering, dlss_ready,
-        lit_scale, parse_negate_jitter, parse_preset, refuse, scaled_size,
+        AtomicU32, AtomicU64, Context, DEFAULT, DITTO, DLSS, FSR, GRID, History, LAYOUTS,
+        MAX_TILES, Mutex, NGX_OUT_OF_GPU_MEMORY, Ngx, OWN, OnceLock, PRESET_M, Params, REFUSED,
+        Relaxed, answering, c_void, dlss_ready, latches, lit_scale, make_feature,
+        parse_negate_jitter, parse_preset, refuse, scaled_size, succeeded,
     };
 
     const NGX_SUCCESS: u32 = 1;
@@ -1898,37 +1916,170 @@ mod tests {
     /// longer would.
     #[test]
     fn a_refused_dlss_hands_the_picture_on() {
-        // NGX loaded and FSR there, DLSS refused or not.
-        let with = |refused: bool| {
+        // DLSS ready or not, FSR there.
+        let with = |dlss: bool| {
             move |u| match u {
-                DLSS => dlss_ready(true, refused),
+                DLSS => dlss,
                 FSR => true,
                 _ => false,
             }
         };
-        assert_eq!(answering(DEFAULT, with(false)), DLSS);
-        assert_eq!(answering(DEFAULT, with(true)), FSR);
-        assert_eq!(answering(DLSS, with(false)), DLSS);
-        assert_eq!(answering(DLSS, with(true)), OWN);
-        assert_eq!(answering(FSR, with(true)), FSR);
-        assert_eq!(answering(OWN, with(true)), OWN);
+        assert_eq!(answering(DEFAULT, with(true)), DLSS);
+        assert_eq!(answering(DEFAULT, with(false)), FSR);
+        assert_eq!(answering(DLSS, with(true)), DLSS);
+        assert_eq!(answering(DLSS, with(false)), OWN);
+        assert_eq!(answering(FSR, with(false)), FSR);
+        assert_eq!(answering(OWN, with(false)), OWN);
         // Neither there: the title's own.
-        let none = |u| u == DLSS && dlss_ready(true, true);
+        let none = |_| false;
         assert_eq!(answering(DEFAULT, none), OWN);
         assert_eq!(answering(DITTO, none), OWN);
-        assert!(!dlss_ready(false, false));
+        assert!(!dlss_ready(false));
     }
 
-    /// The first refusal is the reason kept, with NGX's name for its result
-    /// (the only test that touches [`REFUSED`]).
+    /// Only a refusal another size would meet again is kept: not one for
+    /// want of card memory (a resize on a small card), which is tried
+    /// again at the next size as before.
+    #[test]
+    fn a_refusal_for_want_of_card_memory_is_not_kept() {
+        assert!(latches(0xBAD0_0002)); // PlatformError, #5160
+        assert!(latches(0xBAD0_0001)); // FeatureNotSupported
+        assert!(latches(NGX_FAIL));
+        assert!(!latches(NGX_OUT_OF_GPU_MEMORY));
+    }
+
+    /// The first refusal is the reason kept, with NGX's name for its result.
     #[test]
     fn the_first_refusal_is_the_reason() {
-        refuse("creating the feature", 0xBAD0_0002);
-        refuse("allocating a parameter map", 0xBAD0_000D);
-        let why = REFUSED.get().expect("a refusal is kept");
+        let kept = OnceLock::new();
+        refuse(&kept, "creating the feature", 0xBAD0_0002);
+        refuse(&kept, "creating the feature", 0xBAD0_0001);
+        let why = kept.get().expect("a refusal is kept");
         assert!(why.contains("creating the feature"), "{why}");
         assert!(why.contains("0xbad00002 (PlatformError"), "{why}");
-        assert!(!why.contains("parameter map"), "{why}");
+        assert!(!why.contains("FeatureNotSupported"), "{why}");
+    }
+
+    // A fake of NGX's core for [`make_feature`]: a parameter map whose `Set`
+    // overloads do nothing, and an allocation and a creation that answer
+    // what the test asks.
+    static ALLOCATE_GIVES: AtomicU32 = AtomicU32::new(NGX_SUCCESS);
+    static CREATE_GIVES: AtomicU32 = AtomicU32::new(NGX_SUCCESS);
+    static DESTROYED: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "C" fn fake_set_u32(_: *mut Params, _: *const u8, _: u32) {}
+    unsafe extern "C" fn fake_set_i32(_: *mut Params, _: *const u8, _: i32) {}
+
+    unsafe extern "C" fn fake_allocate(out: *mut *mut Params) -> u32 {
+        let result = ALLOCATE_GIVES.load(Relaxed);
+        if succeeded(result) {
+            let layout = LAYOUTS[0];
+            let mut table = vec![0usize; 17];
+            table[layout.set_u32] = fake_set_u32 as *const () as usize;
+            table[layout.set_i32] = fake_set_i32 as *const () as usize;
+            let vtable = Box::leak(table.into_boxed_slice()).as_ptr();
+            // SAFETY: the caller's out pointer.
+            unsafe { out.write(Box::into_raw(Box::new(Params { vtable }))) };
+        }
+        result
+    }
+
+    unsafe extern "C" fn fake_destroy(_: *mut Params) -> u32 {
+        DESTROYED.fetch_add(1, Relaxed);
+        NGX_SUCCESS
+    }
+
+    unsafe extern "C" fn fake_create(
+        _: *mut c_void,
+        _: i32,
+        _: *mut Params,
+        _: *mut *mut c_void,
+    ) -> u32 {
+        CREATE_GIVES.load(Relaxed)
+    }
+
+    unsafe extern "C" fn fake_evaluate(
+        _: *mut c_void,
+        _: *const c_void,
+        _: *const Params,
+        _: *const c_void,
+    ) -> u32 {
+        NGX_FAIL
+    }
+
+    unsafe extern "C" fn fake_release(_: *mut c_void) -> u32 {
+        NGX_SUCCESS
+    }
+
+    /// #5160 below the frame reset: NGX's refusals go through [`make_feature`]
+    /// to [`REFUSED`] as [`latches`] says, and what the title is answered
+    /// with moves off DLSS only then (the only test that touches
+    /// [`REFUSED`]).
+    #[test]
+    fn a_feature_ngx_will_not_make_takes_dlss_away() {
+        let ngx = Ngx {
+            capability: fake_allocate,
+            allocate: fake_allocate,
+            destroy: fake_destroy,
+            create: fake_create,
+            evaluate: fake_evaluate,
+            release: fake_release,
+            layout: LAYOUTS[0],
+            preset: PRESET_M,
+            negate_jitter: false,
+        };
+        let ctx = Context {
+            flags: 0,
+            max_render: [1280, 720],
+            max_upscale: [1920, 1080],
+            feature: Mutex::new(None),
+            dispatches: AtomicU64::new(0),
+            refused: Mutex::new(None),
+            fsr: None,
+        };
+        let make = || {
+            make_feature(
+                &ngx,
+                &ctx,
+                std::ptr::null_mut(),
+                [1280, 720],
+                [1920, 1080],
+                false,
+            )
+        };
+        // NGX loaded, FSR there.
+        let answered = |asked| {
+            answering(asked, |u| match u {
+                DLSS => dlss_ready(true),
+                FSR => true,
+                _ => false,
+            })
+        };
+
+        // A map not allocated, then a feature refused for want of card
+        // memory: tried again later, DLSS still answers.
+        ALLOCATE_GIVES.store(NGX_FAIL, Relaxed);
+        assert!(make().is_none());
+        ALLOCATE_GIVES.store(NGX_SUCCESS, Relaxed);
+        CREATE_GIVES.store(NGX_OUT_OF_GPU_MEMORY, Relaxed);
+        assert!(make().is_none());
+        assert!(REFUSED.get().is_none(), "{:?}", REFUSED.get());
+        assert!(dlss_ready(true));
+        assert_eq!(answered(DEFAULT), DLSS);
+
+        // #5160's refusal: kept, and the picture moves on.
+        CREATE_GIVES.store(0xBAD0_0002, Relaxed);
+        assert!(make().is_none());
+        let why = REFUSED.get().expect("the refusal is kept");
+        assert!(
+            why.contains("creating the feature") && why.contains("0xbad00002 (PlatformError"),
+            "{why}"
+        );
+        assert!(!dlss_ready(true));
+        assert_eq!(answered(DEFAULT), FSR);
+        assert_eq!(answered(DLSS), OWN);
+        // Each map of a refused creation was given back.
+        assert_eq!(DESTROYED.load(Relaxed), 2);
     }
 
     #[test]
